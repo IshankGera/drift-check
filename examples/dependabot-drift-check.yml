@@ -1,13 +1,14 @@
 # Copy to .github/workflows/drift-check.yml in your project.
 # On every Dependabot pull request, checks your code against the NEW versions,
-# using the OLD versions as the baseline, and fails the PR if a call you make breaks.
+# using the OLD versions as the baseline, comments the result on the PR,
+# and fails the check if a call you make breaks.
 name: drift-check
 
 on: pull_request
 
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: write     # for the drift-check comment
   security-events: write   # only needed for the SARIF upload step
 
 jobs:
@@ -43,7 +44,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: drift-check
-        uses: IshankGera/drift-check@v0.5.0
+        uses: IshankGera/drift-check@v0.7.0
         with:
           updates: ${{ steps.updates.outputs.list }}
 

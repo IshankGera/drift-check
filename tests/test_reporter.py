@@ -33,6 +33,6 @@ def test_annotations_only_inside_github_actions(tmp_path, monkeypatch, capsys):
 def test_json_report(tmp_path):
     out = tmp_path / "r.json"
     Reporter().report(findings(tmp_path), label="Upgrade analysis", json_path=str(out))
-    data = json.loads(out.read_text())
+    data = json.loads(out.read_text(encoding="utf-8"))
     assert data["summary"] == {"errors": 1, "warnings": 1}
     assert data["findings"][1]["kind"] == "import"

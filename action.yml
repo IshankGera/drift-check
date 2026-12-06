@@ -1,5 +1,5 @@
-name: "drift-check"
-description: "Check your Python code against new dependency versions before you upgrade."
+name: "Python Upgrade Impact (drift-check)"
+description: "Comments on Dependabot and Renovate PRs with which lines of your Python code a dependency upgrade breaks."
 author: "Ishank Gera"
 branding:
   icon: "shield"
@@ -19,6 +19,20 @@ inputs:
     description: "py-drift-check version to install (empty = latest)."
     required: false
     default: ""
+  comment:
+    description: >
+      Post the results as one comment on the pull request (updated in place on later runs).
+      Needs `permissions: pull-requests: write`.
+    required: false
+    default: "true"
+  fail-on-breaking:
+    description: "Fail the job when an upgrade breaks your code."
+    required: false
+    default: "true"
+  github-token:
+    description: "Token used to post the pull request comment."
+    required: false
+    default: ${{ github.token }}
 
 outputs:
   exit-code:
@@ -51,6 +65,7 @@ runs:
         DC_UPDATES: ${{ inputs.updates }}
       run: |
         overall=0
+        : > drift-check-results.tsv
         while IFS= read -r line || [ -n "$line" ]; do
           line="$(echo "$line" | tr -d '[:space:]')"
           [ -z "$line" ] && continue
@@ -66,10 +81,34 @@ runs:
           rc=0
           drift-check upgrade "$pkg" --to "$ver" --json-report "drift-check-$pkg.json" --sarif "drift-check-$pkg.sarif" || rc=$?
           echo "::endgroup::"
+          printf '%s\t%s\t%s\n' "$pkg" "$ver" "$rc" >> drift-check-results.tsv
           # Breaking changes (1) outrank setup errors (2) in the final result
           if [ "$rc" -eq 1 ]; then overall=1
           elif [ "$rc" -ne 0 ] && [ "$overall" -eq 0 ]; then overall=$rc
           fi
         done <<< "$DC_UPDATES"
         echo "exit-code=$overall" >> "$GITHUB_OUTPUT"
-        exit $overall
+
+    - name: Report on the pull request
+      if: always() && steps.run.outcome == 'success'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        DC_COMMENT: ${{ inputs.comment }}
+      run: |
+        flag=""
+        [ "$DC_COMMENT" = "true" ] && flag="--comment"
+        drift-check ci-report drift-check-results.tsv $flag || echo "::warning title=drift-check::Could not write the report."
+
+    - name: Result
+      shell: bash
+      env:
+        DC_EXIT: ${{ steps.run.outputs.exit-code }}
+        DC_FAIL: ${{ inputs.fail-on-breaking }}
+      run: |
+        if [ "$DC_EXIT" = "1" ] && [ "$DC_FAIL" != "true" ]; then
+          echo "Breaking changes found (fail-on-breaking is off)."
+          exit 0
+        fi
+        exit "${DC_EXIT:-2}"

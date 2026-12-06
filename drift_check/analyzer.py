@@ -218,6 +218,7 @@ class CallSiteVisitor(ast.NodeVisitor):
 
     def _visit_function(self, node):
         # Decorators, defaults and annotations are evaluated in the enclosing scope
+        self._record_references(node.decorator_list)
         for expr in node.decorator_list + node.args.defaults + [d for d in node.args.kw_defaults if d]:
             self.visit(expr)
         in_class = self._scopes[-1][0] == "class"
@@ -247,6 +248,7 @@ class CallSiteVisitor(ast.NodeVisitor):
         self._scopes.pop()
 
     def visit_ClassDef(self, node: ast.ClassDef):
+        self._record_references(node.decorator_list + node.bases)
         for expr in node.decorator_list + node.bases + [k.value for k in node.keywords]:
             self.visit(expr)
         self._class_attrs.append(self._collect_self_attrs(node))
@@ -395,6 +397,25 @@ class CallSiteVisitor(ast.NodeVisitor):
             self._bind(node.name, OTHER)
         for stmt in node.body:
             self.visit(stmt)
+
+    # ---------- references ----------
+
+    def _record_references(self, exprs):
+        """
+        Decorators and base classes used without calling them (`@asyncio.coroutine`,
+        `class C(SafeConfigParser)`): they must still exist in the target version.
+        """
+        for expr in exprs:
+            if not isinstance(expr, (ast.Name, ast.Attribute)):
+                continue  # calls such as @lru_cache(maxsize=1) are recorded by visit_Call
+            resolved = self._resolve_call(expr)
+            if resolved:
+                package_name, method_name, _ = resolved
+                self.call_sites.append(CallSite(
+                    file_path=self.file_path, line_number=expr.lineno, package_name=package_name,
+                    method_name=method_name, kwargs_passed=[], has_dynamic_kwargs=False,
+                    kind="reference", statement_line=self._statement_line,
+                ))
 
     # ---------- calls ----------
 

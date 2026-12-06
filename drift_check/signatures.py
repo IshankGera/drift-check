@@ -532,8 +532,11 @@ class SignatureResolver:
         package_to_sandbox: Optional[str] = None,
         local_wheel: Optional[str] = None,
         verbose: bool = False,
+        sandbox_python: Optional[str] = None,
     ):
         self.project_python_exec = project_python_exec
+        # Interpreter for the sandbox: the project's by default, or e.g. "3.13" for a Python upgrade
+        self.sandbox_python = sandbox_python
         self.target_version = target_version
         self.package_to_sandbox = package_to_sandbox
         self.verbose = verbose
@@ -569,7 +572,8 @@ class SignatureResolver:
         path = self.sandbox_dir.name
 
         # Match the project's interpreter so the sandbox resolves the same wheels.
-        self._run_uv(uv, ["venv", "--python", self.project_python_exec], path, "Creating the sandbox")
+        self._run_uv(uv, ["venv", "--python", self.sandbox_python or self.project_python_exec], path,
+                     "Creating the sandbox")
 
         if os.name == "nt":
             self.sandbox_python_exec = os.path.join(path, ".venv", "Scripts", "python.exe")
@@ -591,6 +595,13 @@ class SignatureResolver:
             # Only calls into the upgraded package are resolved, so the sandbox is always the target
             target_exec = self.sandbox_python_exec if self.sandbox_dir else self.project_python_exec
             self._cache[key] = self._resolve_with(target_exec, package_name, method_name)
+        return self._cache[key]
+
+    def resolve_in(self, python_exec: str, package_name: str, method_name: str) -> SignatureDefinition:
+        """Signature as seen by any interpreter (e.g. a different Python version)."""
+        key = ("in", python_exec, package_name, method_name)
+        if key not in self._cache:
+            self._cache[key] = self._resolve_with(python_exec, package_name, method_name)
         return self._cache[key]
 
     def resolve_baseline(self, package_name: str, method_name: str) -> SignatureDefinition:

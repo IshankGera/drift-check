@@ -46,7 +46,7 @@ def test_sarif_report(tmp_path, monkeypatch):
     monkeypatch.setenv("GITHUB_WORKSPACE", str(tmp_path))
     out = tmp_path / "r.sarif"
     Reporter().report(sample_findings(tmp_path), sarif_path=str(out), quiet=True)
-    doc = json.loads(out.read_text())
+    doc = json.loads(out.read_text(encoding="utf-8"))
     assert doc["version"] == "2.1.0"
     run = doc["runs"][0]
     assert run["tool"]["driver"]["name"] == "drift-check"
@@ -129,7 +129,7 @@ def test_outdated_summary(outdated_project):
     assert "not used in your code" in out
     assert "current" not in out.split("Outdated dependencies")[1].split("already")[0]
     assert "1 dependency is already up to date" in out
-    data = json.loads((outdated_project / "o.json").read_text())
+    data = json.loads((outdated_project / "o.json").read_text(encoding="utf-8"))
     assert data["summary"]["errors"] == 1
 
 

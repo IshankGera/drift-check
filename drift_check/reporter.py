@@ -59,14 +59,14 @@ class Reporter:
             )
 
     def report(self, findings: List[Finding], label: str = "Upgrade analysis", json_path: Optional[str] = None,
-               sarif_path: Optional[str] = None, quiet: bool = False):
+               sarif_path: Optional[str] = None, quiet: bool = False, meta: Optional[dict] = None):
         """Console table, GitHub annotations in Actions, and optional JSON / SARIF files."""
         if not quiet:
             self.generate_console_report(findings, label=label)
             if os.environ.get("GITHUB_ACTIONS") == "true":
                 self.github_annotations(findings)
         if json_path:
-            self.generate_json_report(findings, json_path, label=label)
+            self.generate_json_report(findings, json_path, label=label, meta=meta)
         if sarif_path:
             self.generate_sarif_report(findings, sarif_path)
 
@@ -130,9 +130,10 @@ class Reporter:
                   f"title=drift-check ({_escape_property(f.package_name)})::{_escape_data(f.message)}")
 
     def generate_json_report(self, findings: List[Finding], output_path: str = "report.json",
-                             label: str = "Upgrade analysis"):
+                             label: str = "Upgrade analysis", meta: Optional[dict] = None):
         data = {
             "check": label,
+            **({"upgrade": meta} if meta else {}),
             "summary": {
                 "errors": sum(1 for f in findings if f.severity == "ERROR"),
                 "warnings": sum(1 for f in findings if f.severity == "WARNING"),
@@ -167,6 +168,9 @@ def _escape_property(value: str) -> str:
 _RULES = [
     ("Import '", "removed-import", "An imported name no longer exists in the target version"),
     ("Method '", "removed-api", "A function, class or method no longer exists in the target version"),
+    ("used as a decorator or base class", "removed-api", "A function, class or method no longer exists in the target version"),
+    ("is not available in Python", "removed-stdlib-module", "A standard library module was removed in the new Python"),
+    ("does not install on Python", "incompatible-package", "A pinned package does not install on the new Python"),
     ("is no longer supported", "removed-parameter", "A keyword argument is no longer accepted"),
     ("Required parameter", "missing-required-argument", "A parameter became required"),
     ("positional argument", "too-many-positional", "Fewer positional arguments are accepted"),

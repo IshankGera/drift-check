@@ -32,6 +32,6 @@ def test_only_new_errors_are_reported(tmp_path):
 
 
 def test_config_excludes_virtualenvs(tmp_path):
-    cfg = json.loads(typecheck.write_config(tmp_path, tmp_path).read_text())
+    cfg = json.loads(typecheck.write_config(tmp_path, tmp_path).read_text(encoding="utf-8"))
     assert str(tmp_path / ".venv") in cfg["exclude"]
     assert cfg["include"] == [str(tmp_path)]

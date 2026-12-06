@@ -18,11 +18,12 @@ from drift_check.pypi import PyPIResolver, latest_release
 from drift_check.scanner import ProjectScanner
 from drift_check.analyzer import ASTAnalyzer
 from drift_check.signatures import SignatureResolver, SandboxError
-from drift_check import importnames, probe as probe_mod
+from drift_check import cireport, importnames, probe as probe_mod, pythoncheck
 from drift_check import testrun, typecheck as typecheck_mod
 from drift_check.fullenv import ProjectSandbox, project_pythonpath
 from drift_check.rules import RuleEngine, suppress_consequences
 from drift_check.reporter import Reporter
+from drift_check.models import Finding
 import importlib.metadata
 
 app = typer.Typer()
@@ -69,6 +70,10 @@ def version_callback(value: bool):
     if value:
         print(f"drift-check {importlib.metadata.version('py-drift-check')}")
         raise typer.Exit()
+# Installed version found by establish_baseline, per package (used in reports)
+BASELINE_VERSIONS = {}
+
+
 def establish_baseline(package: str) -> str:
     """
     Confirms the package is declared and that the installed version matches the declaration.
@@ -102,6 +107,7 @@ def establish_baseline(package: str) -> str:
         raise typer.Exit(code=EXIT_TOOL_ERROR)
 
     console.print(f"[green]✓ Baseline established:[/green] {package} == {baseline.baseline_version}")
+    BASELINE_VERSIONS[package] = baseline.baseline_version
     return project_python
 
 
@@ -131,7 +137,7 @@ def collect_call_sites(package: str, project_python: str):
 
 
 def check_calls(package: str, version: str, local_wheel: Optional[str], project_python: str,
-                call_sites, verbose: bool = False):
+                call_sites, verbose: bool = False, sandbox_python: Optional[str] = None):
     """Builds the target sandbox and evaluates every call site. Raises SandboxError."""
     sig_resolver = SignatureResolver(
         project_python_exec=project_python,
@@ -139,6 +145,7 @@ def check_calls(package: str, version: str, local_wheel: Optional[str], project_
         package_to_sandbox=package,
         local_wheel=local_wheel,
         verbose=verbose,
+        sandbox_python=sandbox_python,
     )
     rule_engine = RuleEngine()
     findings = []
@@ -208,7 +215,8 @@ def upgrade(
 
     if not call_sites:
         console.print(f"[green]✓ No calls to '{package}' found in this project. Nothing to check.[/green]")
-        Reporter().report([], json_path=json_report, sarif_path=sarif, quiet=True)
+        Reporter().report([], json_path=json_report, sarif_path=sarif, quiet=True,
+                          meta={"package": package, "from": BASELINE_VERSIONS.get(package), "to": to_version})
         return
 
     resolved_target = resolve_target(package, to_version, local_wheel)
@@ -223,7 +231,8 @@ def upgrade(
         raise typer.Exit(code=EXIT_TOOL_ERROR)
 
     # 6. Report Generation
-    Reporter().report(all_findings, json_path=json_report, sarif_path=sarif)
+    Reporter().report(all_findings, json_path=json_report, sarif_path=sarif,
+                      meta={"package": package, "from": BASELINE_VERSIONS.get(package), "to": resolved_target})
     
     # 7. CI/CD Exit Code Enforcement
     has_breaking_changes = any(f.severity == "ERROR" for f in all_findings)
@@ -595,6 +604,156 @@ def run():
         print("\ndrift-check crashed (this is a bug in drift-check, not in your code). "
               "Please report it at https://github.com/IshankGera/drift-check/issues", file=sys.stderr)
         sys.exit(EXIT_TOOL_ERROR)
+
+
+@app.command("python")
+def python_command(
+    to: str = typer.Option(..., "--to", help="Python version to upgrade to, e.g. 3.13"),
+    skip_packages: bool = typer.Option(
+        False, "--skip-packages", help="Only check your code against the standard library (faster)."
+    ),
+    json_report: str = typer.Option(
+        None, "--json-report", help="Also write the findings to this JSON file (for CI)."
+    ),
+    sarif: str = typer.Option(
+        None, "--sarif", help="Also write a SARIF file, for GitHub code scanning."
+    ),
+):
+    """
+    Check what breaks when you upgrade Python itself.
+
+    Finds standard library modules and functions your code uses that the new Python removed,
+    and pinned packages that no longer install on it (with the oldest release that does, and
+    whether moving to it breaks your calls).
+    """
+    project_python = EnvironmentDetector(".").find_python_executable()
+    current = pythoncheck.python_info(project_python)
+    console.print(f"[bold blue]Python upgrade check: {current.version} -> {to}...[/bold blue]")
+
+    target = pythoncheck.TargetPython(to)
+    try:
+        with console.status(f"[dim]Creating a Python {to} sandbox (uv downloads it if needed)...[/dim]"):
+            target.create()
+        target_info = pythoncheck.python_info(target.python)
+        console.print(f"[green]✓ Sandbox ready:[/green] Python {target_info.version}")
+        if Version(target_info.version) <= Version(current.version):
+            console.print(f"[yellow]Note: Python {target_info.version} is not newer than your current "
+                          f"{current.version}.[/yellow]")
+
+        root = Path(".").resolve()
+        py_files, _ = ProjectScanner(".").scan()
+        stdlib = pythoncheck.stdlib_names(current, target_info) - pythoncheck.local_top_level_names(py_files, root)
+        findings = []
+
+        # 1. Removed standard library modules
+        imports = pythoncheck.module_imports(py_files)
+        used = [m for m in imports if m.split(".")[0] in stdlib]
+        with console.status("[dim]Checking standard library modules...[/dim]"):
+            removed = pythoncheck.missing_modules(target.python, used) - pythoncheck.missing_modules(project_python, used)
+        for module in sorted(removed):
+            for file_path, line in imports[module]:
+                findings.append(Finding("ERROR", file_path, line, module.split(".")[0], module,
+                                        f"Module '{module}' is not available in Python {target_info.short} "
+                                        f"(it is in {current.short} today).", kind="import"))
+        removed_tops = {m.split(".")[0] for m in removed if "." not in m}
+
+        # 2. Removed or changed standard library functions
+        all_calls = ASTAnalyzer(py_files, root=Path(".")).analyze()
+        std_calls = [c for c in all_calls if c.package_name in stdlib and c.package_name not in removed_tops]
+        resolver = SignatureResolver(project_python_exec=project_python)
+        engine = RuleEngine()
+        std_findings = []
+        with console.status(f"[dim]Checking {len(std_calls)} standard library call(s)...[/dim]"):
+            for call in std_calls:
+                sig = resolver.resolve_in(target.python, call.package_name, call.method_name)
+                baseline = resolver.resolve_in(project_python, call.package_name, call.method_name) \
+                    if RuleEngine.needs_baseline(call, sig) else None
+                std_findings.extend(f for f in engine.evaluate(call, sig, baseline)
+                                    if f.severity == "ERROR" or f.message.startswith("Deprecated"))
+        findings.extend(suppress_consequences(std_findings))
+
+        # 3. Pinned packages on the new Python
+        package_results = []
+        if not skip_packages:
+            declared = DependencyDeclarationResolver(".").declared()
+            installed = {}
+            baseline_resolver = BaselineResolver(project_python)
+            for name in declared:
+                version = baseline_resolver.get_installed_version(name)
+                if version:
+                    installed[name] = version
+
+            def calls_for(name):
+                modules = set(importnames.import_names(project_python, name))
+                return [c for c in all_calls if c.package_name in modules]
+
+            def run_check(name, version, calls):
+                return check_calls(name, version, None, project_python, calls, sandbox_python=to)
+
+            with console.status("[dim]Checking your packages...[/dim]") as status:
+                package_results = pythoncheck.check_packages(
+                    target, target_info, installed, calls_for, run_check,
+                    log=lambda m: status.update(f"[dim]{escape(m)}[/dim]"))
+
+            req_file = "requirements.txt" if Path("requirements.txt").exists() else "pyproject.toml"
+            for r in package_results:
+                if r.installs:
+                    continue
+                if r.minimum is None:
+                    findings.append(Finding("ERROR", str(root / req_file), 1, r.name, r.name,
+                                            f"{r.name} {r.installed} does not install on Python {target_info.short} "
+                                            f"({r.reason}), and no newer release was found that does."))
+                else:
+                    findings.append(Finding("WARNING", str(root / req_file), 1, r.name, r.name,
+                                            f"{r.name} {r.installed} does not install on Python {target_info.short} "
+                                            f"({r.reason}). Oldest release that does: {r.minimum}."))
+                    findings.extend(r.findings)
+    except SandboxError as e:
+        console.print(f"[bold red]❌ Error:[/bold red] {e}")
+        raise typer.Exit(code=EXIT_TOOL_ERROR)
+    finally:
+        target.cleanup()
+
+    # Summary
+    if package_results:
+        table = Table(title=f"Your packages on Python {target_info.short}", header_style="bold magenta")
+        for column in ("Package", "Installed", f"On Python {target_info.short}", "Your code"):
+            table.add_column(column)
+        for r in package_results:
+            if r.installs:
+                row = ("[green]✓ installs[/green]", "-")
+            elif r.minimum:
+                errors = sum(1 for f in r.findings if f.severity == "ERROR")
+                code = (f"[bold red]❌ {errors} breaking at {r.minimum}[/bold red]" if errors
+                        else ("[green]✓ safe[/green]" if r.calls else "[green]✓ not used[/green]"))
+                if r.note:
+                    code = f"[yellow]not checked: {escape(r.note)}[/yellow]"
+                row = (f"[yellow]⚠ needs ≥ {r.minimum}[/yellow]", code)
+            else:
+                row = ("[bold red]❌ no release installs[/bold red]", "-")
+            table.add_row(escape(r.name), escape(r.installed), *row)
+        console.print(table)
+
+    Reporter().report(findings, label=f"Python {current.short} -> {target_info.short} check",
+                      json_path=json_report, sarif_path=sarif)
+    if any(f.severity == "ERROR" for f in findings):
+        console.print(f"\n[bold red]Build Failed:[/bold red] Your project is not ready for Python {target_info.short}.")
+        raise typer.Exit(code=EXIT_BREAKING)
+
+
+@app.command("ci-report", hidden=True)
+def ci_report(
+    results: Path = typer.Argument(..., help="File with one 'package<TAB>version<TAB>exit code' line per upgrade."),
+    report_dir: Path = typer.Option(Path("."), "--report-dir", help="Folder with the drift-check-<package>.json files."),
+    comment: bool = typer.Option(False, "--comment", help="Post or update a comment on the pull request."),
+    output: Path = typer.Option(None, "--output", help="Also write the Markdown report to this file."),
+):
+    """Summarize upgrade checks for CI: job summary, and optionally one pull request comment."""
+    body = cireport.render_markdown(cireport.load_results(results, report_dir))
+    if output:
+        output.write_text(body, encoding="utf-8")
+    for message in cireport.publish(body, post_comment=comment):
+        print(message)
 
 
 if __name__ == "__main__":

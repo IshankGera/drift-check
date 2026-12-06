@@ -5,7 +5,7 @@
 [![Total downloads](https://static.pepy.tech/badge/py-drift-check)](https://pepy.tech/projects/py-drift-check)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**Know which lines of your Python code a dependency upgrade will break, before you upgrade.**
+**Know which lines of your Python code an upgrade will break, before you upgrade: a dependency, or Python itself.**
 
 Changelogs list every change in a release. Linters and type checkers only see the versions you already have installed. `drift-check` answers one question: *"If I upgrade this package right now, what in **my** code breaks?"*
 
@@ -25,6 +25,7 @@ pip install py-drift-check        # or with pip
 | Command | What it checks | Needs |
 |---|---|---|
 | `drift-check upgrade` | Your calls against the new version's API: removed methods and imports, removed/renamed keyword arguments, new required arguments, positional-argument changes, deprecations | Nothing extra. Fast, never runs your code |
+| `drift-check python` | Upgrading Python itself: removed standard library modules and functions you use, pinned packages that no longer install (and the oldest release that does), and whether moving to it breaks your calls | Nothing extra. `uv` downloads the target Python |
 | `drift-check outdated` | Every dependency with a newer release, in one run: which upgrades are safe for your code and which break it | Nothing extra |
 | `drift-check typecheck` | Runs a type checker before and after the upgrade and reports **only new** type errors. Catches cases the call check cannot see, such as methods on your own subclasses of the package's classes | Your project's dependencies (copied into a sandbox) |
 | `drift-check test` | Runs your tests with the new version and compares with today: newly failing tests, new deprecation warnings, and calls into the package that **no test runs** | `pytest` tests |
@@ -43,6 +44,7 @@ All commands share the same exit codes, so they drop straight into CI:
 Run from your project folder, with its virtual environment present (`.venv`, `venv`, `env`, or an activated one). To point at a different interpreter, set `DRIFT_CHECK_PYTHON=/path/to/python`.
 
 ```bash
+drift-check python --to 3.13
 drift-check outdated
 drift-check upgrade openai --to 2.0.0
 drift-check typecheck pydantic --to 2.9.2
@@ -57,6 +59,31 @@ drift-check upgrade my-sdk --to 2.0.0 --local-wheel ./dist/my_sdk-2.0.0-py3-none
 ```
 
 The baseline (your current version) is read from `requirements.txt`, `pyproject.toml` (`[project]` dependencies, optional dependencies and `[dependency-groups]`), or `uv.lock`, and must match what is installed.
+
+## 🐍 `python`: upgrading Python itself
+
+A new Python version can break a project in two ways at once: the standard library removes things your code uses, and old pins of your packages stop installing, so they have to move too. `drift-check python` checks both in a sandbox running the target Python:
+
+```text
+$ drift-check python --to 3.13                      # project currently on Python 3.9
+
+            Your packages on Python 3.13
+┃ Package ┃ Installed ┃ On Python 3.13  ┃ Your code              ┃
+│ openai  │ 0.28.0    │ ✓ installs      │ -                      │
+│ pyyaml  │ 5.4.1     │ ⚠ needs ≥ 6.0.2 │ ❌ 1 breaking at 6.0.2 │
+
+│ ❌ ERROR │ app.py:6  │ Module 'distutils.version' is not available in Python 3.13 (it is in 3.9 today).
+│ ❌ ERROR │ app.py:3  │ Module 'imp' is not available in Python 3.13 (it is in 3.9 today).
+│ ❌ ERROR │ app.py:13 │ Method 'getargspec' no longer exists in the target version.
+│ ❌ ERROR │ app.py:24 │ 'coroutine' no longer exists in the target version (used as a decorator or base class).
+│ ❌ ERROR │ app.py:18 │ Required parameter 'Loader' is not passed (it is required in the target version).
+```
+
+1. **Standard library modules:** every module you import is looked up in the target Python. Modules removed since your version (`distutils`, `imp`, `cgi`, `telnetlib`, ...) are errors. Your own modules with the same name are not confused with them.
+2. **Standard library calls:** functions, classes, decorators and base classes you use are checked with the same rules as `upgrade` (removed, changed arguments, deprecated), comparing your current Python with the target.
+3. **Packages:** each pinned package is installed on the target Python. If it does not install, the oldest newer release that does is found (wheels for the target first), and your calls into it are checked against that release.
+
+`--skip-packages` checks only the standard library, in a few seconds. Deprecations in functions written in C (such as `datetime.utcnow`) are not visible statically; `drift-check test` reports them when your tests run.
 
 ## 📋 `outdated`: every upgrade at once
 
@@ -85,26 +112,51 @@ Checks every declared dependency against its latest stable release. `--only NAME
 │          │          │          │ `pydantic.TypeAdapter.validate_python` instead.
 ```
 
-## 🤖 CI: GitHub Action
+## 🤖 CI: GitHub Action with a pull request comment
 
-`action.yml` in this repository is a ready-made GitHub Action. It checks one or more `name==version` upgrades, fails the job on breaking changes, and shows findings as inline annotations on the pull request.
+The **Python Upgrade Impact (drift-check)** Action checks the upgrades in a pull request and posts **one comment** with the result, updated in place on every new push:
+
+> ## 🔎 drift-check: upgrade impact on your code
+> **1 of 2 upgrade(s) break calls in your code.**
+>
+> | Package | Upgrade | Result |
+> |---|---|---|
+> | `openai` | 0.28.0 → 1.50.0 | ❌ 1 breaking |
+> | `rich` | 13.7.0 → 14.0.0 | ✅ Safe for your code |
+>
+> ❌ `app.py:3` Method 'ChatCompletion.create' no longer exists in the target version.
 
 ```yaml
-- uses: IshankGera/drift-check@v0.5.0
-  with:
-    updates: |
-      openai==2.0.0
-      pydantic==2.9.2
+permissions:
+  contents: read
+  pull-requests: write        # for the comment
+
+steps:
+  - uses: IshankGera/drift-check@v0.7.0
+    with:
+      updates: |
+        openai==2.0.0
+        pydantic==2.9.2
 ```
 
-[`examples/dependabot-drift-check.yml`](examples/dependabot-drift-check.yml) is a complete workflow for Dependabot pull requests. It installs the **old** versions as the baseline and checks your code against the **new** ones.
+| Input | Default | |
+|---|---|---|
+| `updates` | (required) | One `name==version` per line |
+| `comment` | `true` | Post/update the pull request comment. The same report is always added to the job summary |
+| `fail-on-breaking` | `true` | Fail the job when an upgrade breaks your code. Set to `false` to only comment |
+| `working-directory` | `.` | Project folder |
+| `drift-check-version` | latest | Pin the drift-check version |
+
+Findings also appear as inline annotations on the changed files. Pull requests from forks get the job summary but no comment, because GitHub's default token is read-only for them.
+
+[`examples/dependabot-drift-check.yml`](examples/dependabot-drift-check.yml) is a complete workflow for Dependabot pull requests: it installs the **old** versions as the baseline and checks your code against the **new** ones.
 
 Every command also accepts `--json-report report.json` and `--sarif report.sarif`. Inside GitHub Actions, findings are printed as `::error` / `::warning` annotations automatically.
 
 To see findings in the repository's **Security → Code scanning** tab, upload the SARIF files the Action writes:
 
 ```yaml
-- uses: IshankGera/drift-check@v0.5.0
+- uses: IshankGera/drift-check@v0.7.0
   with:
     updates: openai==2.0.0
 - uses: github/codeql-action/upload-sarif@v3

@@ -29,6 +29,15 @@ class RuleEngine:
         if call.kind == "import":
             return self._evaluate_import(call, sig, baseline, finding)
 
+        if call.kind == "reference":
+            # Used as a decorator or base class, not called here: it only has to exist
+            if sig.error_code == "METHOD_NOT_FOUND":
+                if baseline is not None and baseline.error_code == "METHOD_NOT_FOUND":
+                    return []
+                return [finding("ERROR", f"'{sig.method_name}' no longer exists in the target version "
+                                         f"(used as a decorator or base class).")]
+            return self._deprecation(sig, baseline, finding)
+
         findings: List[Finding] = []
 
         # 1. Does the method still exist?
@@ -135,7 +144,7 @@ class RuleEngine:
         """True when the target version shows a problem that must be confirmed against today's version."""
         if sig.error_code == "METHOD_NOT_FOUND" or sig.deprecated:
             return True
-        if call.kind == "import" or sig.is_unknown:
+        if call.kind in ("import", "reference") or sig.is_unknown:
             return False
         if not sig.accepts_kwargs and any(k not in sig.valid_parameters for k in call.kwargs_passed):
             return True
