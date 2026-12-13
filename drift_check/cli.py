@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 import typer
 from rich.console import Console
 from rich.markup import escape
+from rich import box
 from rich.table import Table
 from packaging.utils import canonicalize_name, parse_wheel_filename, InvalidWheelFilename
 from packaging.version import Version, InvalidVersion
@@ -302,7 +303,7 @@ def outdated(
         modules = set(importnames.import_names(project_python, name))
         calls = [c for c in all_calls if c.package_name in modules]
         if not calls:
-            rows.append((name, installed, latest, "0", "[green]✓ safe (not used in your code)[/green]"))
+            rows.append((name, installed, latest, "0", "[green]✓ not used in your code[/green]"))
             continue
 
         with console.status(f"[dim]{name}: checking {len(calls)} call(s) against {latest}...[/dim]"):
@@ -317,14 +318,14 @@ def outdated(
         if errors:
             result = f"[bold red]❌ {errors} breaking[/bold red]" + (f", {warnings} warning(s)" if warnings else "")
         elif warnings:
-            result = f"[yellow]⚠ safe, {warnings} warning(s)[/yellow]"
+            result = f"[yellow]⚠ no API breaks, {warnings} warning(s)[/yellow]"
         else:
-            result = "[green]✓ safe[/green]"
+            result = "[green]✓ no API breaks[/green]"
         rows.append((name, installed, latest, str(len(calls)), result))
         per_package[name] = findings
         all_findings.extend(findings)
 
-    table = Table(title="Outdated dependencies", header_style="bold magenta")
+    table = Table(box=box.ROUNDED, title="Outdated dependencies", header_style="bold magenta")
     for column in ("Package", "Installed", "Latest", "Calls", "Result"):
         table.add_column(column)
     for row in rows:
@@ -716,7 +717,7 @@ def python_command(
 
     # Summary
     if package_results:
-        table = Table(title=f"Your packages on Python {target_info.short}", header_style="bold magenta")
+        table = Table(box=box.ROUNDED, title=f"Your packages on Python {target_info.short}", header_style="bold magenta")
         for column in ("Package", "Installed", f"On Python {target_info.short}", "Your code"):
             table.add_column(column)
         for r in package_results:
@@ -725,7 +726,7 @@ def python_command(
             elif r.minimum:
                 errors = sum(1 for f in r.findings if f.severity == "ERROR")
                 code = (f"[bold red]❌ {errors} breaking at {r.minimum}[/bold red]" if errors
-                        else ("[green]✓ safe[/green]" if r.calls else "[green]✓ not used[/green]"))
+                        else ("[green]✓ no API breaks[/green]" if r.calls else "[green]✓ not used[/green]"))
                 if r.note:
                     code = f"[yellow]not checked: {escape(r.note)}[/yellow]"
                 row = (f"[yellow]⚠ needs ≥ {r.minimum}[/yellow]", code)

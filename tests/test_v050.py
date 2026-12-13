@@ -125,7 +125,7 @@ def test_outdated_summary(outdated_project):
     assert result.exit_code == 1, result.output
     out = result.output
     assert "brokenpkg" in out and "1 breaking" in out
-    assert "safepkg" in out and "✓ safe" in out
+    assert "safepkg" in out and "✓ no API breaks" in out
     assert "not used in your code" in out
     assert "current" not in out.split("Outdated dependencies")[1].split("already")[0]
     assert "1 dependency is already up to date" in out

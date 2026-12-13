@@ -52,7 +52,7 @@ runs:
         if command -v pipx >/dev/null 2>&1; then
           # Isolated install: drift-check's own dependencies never change the project's versions.
           pipx install --force "$spec"
-          echo "DRIFT_CHECK_PYTHON=$(python -c 'import sys; print(sys.executable)')" >> "$GITHUB_ENV"
+          echo "DC_ISOLATED=true" >> "$GITHUB_ENV"
         else
           python -m pip install --quiet "$spec"
         fi
@@ -64,6 +64,12 @@ runs:
       env:
         DC_UPDATES: ${{ inputs.updates }}
       run: |
+        # drift-check is installed in its own environment (pipx), so tell it which Python holds the
+        # project's packages: a project virtual environment if there is one, else the current python.
+        if [ "${DC_ISOLATED:-}" = "true" ] && [ -z "${DRIFT_CHECK_PYTHON:-}" ] && [ -z "${VIRTUAL_ENV:-}" ] \
+           && [ ! -d .venv ] && [ ! -d venv ] && [ ! -d env ]; then
+          export DRIFT_CHECK_PYTHON="$(python -c 'import sys; print(sys.executable)')"
+        fi
         overall=0
         : > drift-check-results.tsv
         while IFS= read -r line || [ -n "$line" ]; do

@@ -7,18 +7,71 @@
 
 **Know which lines of your Python code an upgrade will break, before you upgrade: a dependency, or Python itself.**
 
-Changelogs list every change in a release. Linters and type checkers only see the versions you already have installed. `drift-check` answers one question: *"If I upgrade this package right now, what in **my** code breaks?"*
+```bash
+uvx py-drift-check outdated          # no install needed: run it in your project folder
+```
 
-It builds a throwaway sandbox with the new version, compares it with the code you actually use, and reports only what affects you. New features and changes to things you never call are ignored.
+![drift-check outdated: one table showing which dependency upgrades break your code](https://raw.githubusercontent.com/IshankGera/drift-check/master/docs/demo-outdated.png)
+
+Changelogs list every change in a release. Linters and type checkers only see the versions you already have installed. `drift-check` answers one question: *"If I upgrade this package (or Python) right now, what in **my** code breaks?"*
+
+It builds a throwaway sandbox with the new version, compares it with the code you actually use, and reports only what affects you. New features and changes to things you never call are ignored. It checks APIs (functions, arguments, imports), not behaviour, so keep your tests in the loop (`drift-check test` runs them against the new version for you).
 
 ## 📦 Installation
 
+The PyPI package is **`py-drift-check`**. The command is **`drift-check`** (`py-drift-check` works too).
+
 ```bash
-uv tool install py-drift-check    # recommended
-pip install py-drift-check        # or with pip
+uvx py-drift-check outdated       # run once, nothing installed (needs uv)
+uv tool install py-drift-check    # install the drift-check command
+pipx install py-drift-check       # or with pipx
+pip install py-drift-check        # or into an environment
 ```
 
-`uv` is installed automatically and is used to build the sandboxes.
+Run it from your project folder, with the project's virtual environment present (`.venv`, `venv`, `env`, or an activated one). `uv` is installed automatically as a dependency and builds the sandboxes.
+
+## 🧰 Common upgrades
+
+### Check which dependency upgrades are safe
+
+```bash
+uvx py-drift-check outdated
+```
+
+Every declared dependency with a newer release, checked against your code in one run.
+
+### Check if upgrading Python (e.g. to 3.13) breaks your code
+
+```bash
+uvx py-drift-check python --to 3.13
+```
+
+Finds standard library modules and functions you use that the new Python removed (`distutils`, `imp`, `cgi`, `inspect.getargspec`, `asyncio.coroutine`, ...), pinned packages that no longer install on it, the oldest release of each that does, and whether moving to that release breaks your calls.
+
+### Upgrade the OpenAI SDK safely (0.x → 1.x and later)
+
+```bash
+uvx py-drift-check upgrade openai --to 1.50.0
+```
+
+Flags calls such as `openai.ChatCompletion.create` that were removed, through clients created anywhere in your code (`self.client`, imported clients, chained calls). For server-side changes the SDK cannot see, such as `max_tokens` on reasoning models, see [`probe`](#-probe-server-side-checks-for-llm-apps-optional).
+
+### Upgrade Pydantic v1 → v2 safely
+
+```bash
+uvx py-drift-check upgrade pydantic --to 2.9.2    # removed and deprecated module-level APIs
+uvx py-drift-check test pydantic --to 2.9.2       # runs your tests on v2: failures and deprecation warnings
+```
+
+`upgrade` reports module-level functions and decorators that v2 removed or deprecated, such as `parse_obj_as` and `@validator`. Methods on **your own** models (`User.parse_obj(...)`, `.dict()`) still work in v2 but are deprecated, and are not reported yet. Run your tests in v2 with `drift-check test`, and read the Pydantic migration guide alongside.
+
+### Check any package before upgrading
+
+```bash
+uvx py-drift-check upgrade <package> --to <version>
+```
+
+Works for any package on PyPI, or a local wheel with `--local-wheel` for internal packages.
 
 ## 🧭 Checks, from fastest to deepest
 
@@ -26,7 +79,7 @@ pip install py-drift-check        # or with pip
 |---|---|---|
 | `drift-check upgrade` | Your calls against the new version's API: removed methods and imports, removed/renamed keyword arguments, new required arguments, positional-argument changes, deprecations | Nothing extra. Fast, never runs your code |
 | `drift-check python` | Upgrading Python itself: removed standard library modules and functions you use, pinned packages that no longer install (and the oldest release that does), and whether moving to it breaks your calls | Nothing extra. `uv` downloads the target Python |
-| `drift-check outdated` | Every dependency with a newer release, in one run: which upgrades are safe for your code and which break it | Nothing extra |
+| `drift-check outdated` | Every dependency with a newer release, in one run: which upgrades break your calls and which do not | Nothing extra |
 | `drift-check typecheck` | Runs a type checker before and after the upgrade and reports **only new** type errors. Catches cases the call check cannot see, such as methods on your own subclasses of the package's classes | Your project's dependencies (copied into a sandbox) |
 | `drift-check test` | Runs your tests with the new version and compares with today: newly failing tests, new deprecation warnings, and calls into the package that **no test runs** | `pytest` tests |
 | `drift-check probe` | Optional add-on for LLM apps: checks `chat.completions.create()` calls against the provider's server, or against built-in rules with `--offline` | An API key, except with `--offline` |
@@ -35,13 +88,13 @@ All commands share the same exit codes, so they drop straight into CI:
 
 | Code | Meaning |
 |---|---|
-| `0` | Safe (warnings may be present) |
+| `0` | No breaking changes found (warnings may be present) |
 | `1` | Breaking changes found |
 | `2` | Setup error: package not declared/installed, version not found, invalid wheel, or sandbox build failed |
 
-## 💻 Quickstart
+## 💻 All commands
 
-Run from your project folder, with its virtual environment present (`.venv`, `venv`, `env`, or an activated one). To point at a different interpreter, set `DRIFT_CHECK_PYTHON=/path/to/python`.
+To point at a different interpreter than the project's virtual environment, set `DRIFT_CHECK_PYTHON=/path/to/python`.
 
 ```bash
 drift-check python --to 3.13
@@ -88,10 +141,13 @@ $ drift-check python --to 3.13                      # project currently on Pytho
 ## 📋 `outdated`: every upgrade at once
 
 ```text
-┃ Package  ┃ Installed ┃ Latest ┃ Calls ┃ Result                         ┃
-│ openai   │ 0.28.0    │ 3.59.0 │ 1     │ ❌ 1 breaking                  │
-│ pydantic │ 1.10.13   │ 2.14.4 │ 2     │ ⚠ safe, 1 warning(s)           │
-│ requests │ 2.32.5    │ 2.34.2 │ 0     │ ✓ safe (not used in your code) │
+╭──────────┬───────────┬────────┬───────┬───────────────────────────────╮
+│ Package  │ Installed │ Latest │ Calls │ Result                        │
+├──────────┼───────────┼────────┼───────┼───────────────────────────────┤
+│ openai   │ 0.28.0    │ 3.68.0 │ 1     │ ❌ 1 breaking                 │
+│ pydantic │ 1.10.13   │ 2.14.4 │ 3     │ ⚠ no API breaks, 1 warning(s) │
+│ requests │ 2.32.5    │ 2.34.2 │ 0     │ ✓ not used in your code       │
+╰──────────┴───────────┴────────┴───────┴───────────────────────────────╯
 ```
 
 Checks every declared dependency against its latest stable release. `--only NAME` limits it to some packages, and `--details` prints every finding. Exits `1` if any upgrade breaks your code.
@@ -122,7 +178,7 @@ The **Python Upgrade Impact (drift-check)** Action checks the upgrades in a pull
 > | Package | Upgrade | Result |
 > |---|---|---|
 > | `openai` | 0.28.0 → 1.50.0 | ❌ 1 breaking |
-> | `rich` | 13.7.0 → 14.0.0 | ✅ Safe for your code |
+> | `rich` | 13.7.0 → 14.0.0 | ✅ No API breaks in your calls |
 >
 > ❌ `app.py:3` Method 'ChatCompletion.create' no longer exists in the target version.
 
@@ -132,7 +188,7 @@ permissions:
   pull-requests: write        # for the comment
 
 steps:
-  - uses: IshankGera/drift-check@v0.7.0
+  - uses: IshankGera/drift-check@v0.7.1
     with:
       updates: |
         openai==2.0.0
@@ -149,14 +205,19 @@ steps:
 
 Findings also appear as inline annotations on the changed files. Pull requests from forks get the job summary but no comment, because GitHub's default token is read-only for them.
 
-[`examples/dependabot-drift-check.yml`](examples/dependabot-drift-check.yml) is a complete workflow for Dependabot pull requests: it installs the **old** versions as the baseline and checks your code against the **new** ones.
+Ready-made workflows (both install the **old** versions as the baseline and check your code against the **new** ones):
+
+- [`examples/requirements-pr-drift-check.yml`](examples/requirements-pr-drift-check.yml): any pull request that changes pinned versions in `requirements.txt`, whoever opened it.
+- [`examples/dependabot-drift-check.yml`](examples/dependabot-drift-check.yml): Dependabot pull requests, using Dependabot's own metadata.
+
+[`examples/demo-project`](examples/demo-project) is a tiny project to try it on a real pull request in a few minutes.
 
 Every command also accepts `--json-report report.json` and `--sarif report.sarif`. Inside GitHub Actions, findings are printed as `::error` / `::warning` annotations automatically.
 
 To see findings in the repository's **Security → Code scanning** tab, upload the SARIF files the Action writes:
 
 ```yaml
-- uses: IshankGera/drift-check@v0.7.0
+- uses: IshankGera/drift-check@v0.7.1
   with:
     updates: openai==2.0.0
 - uses: github/codeql-action/upload-sarif@v3

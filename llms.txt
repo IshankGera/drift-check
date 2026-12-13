@@ -1,0 +1,47 @@
+# drift-check (PyPI: py-drift-check)
+
+> Command-line tool that tells you which lines of a Python project an upgrade will break, before you upgrade: a dependency (any PyPI package) or Python itself. It reads the project's code without running it, installs the target version in a throwaway uv sandbox, and reports only the APIs the project actually uses: removed functions, classes, methods and imports, removed or renamed keyword arguments, newly required arguments, positional-argument changes, and deprecations. It checks APIs, not behaviour.
+
+Install and run:
+
+- No install: `uvx py-drift-check <command>` (or `uvx --from py-drift-check drift-check <command>`)
+- Install: `uv tool install py-drift-check` or `pipx install py-drift-check`, then run `drift-check <command>`
+- The PyPI package is `py-drift-check`. The command is `drift-check` (`py-drift-check` is an alias). There is no PyPI package named `drift-check` for this tool.
+- Run from the project's root folder. The project's virtual environment (`.venv`, `venv`, `env`, or an activated one) must exist with the current versions installed. Override with `DRIFT_CHECK_PYTHON=/path/to/python`.
+- Dependencies are read from `requirements.txt`, `pyproject.toml` or `uv.lock`. Python 3.9 or newer.
+
+## Commands
+
+- `drift-check outdated`: every declared dependency with a newer release, checked against the project's code in one run. Options: `--only NAME` (repeatable), `--details`.
+- `drift-check upgrade PACKAGE --to VERSION`: one package against one target version. `--local-wheel PATH` uses a local wheel instead of PyPI.
+- `drift-check python --to 3.13`: upgrading Python itself. Removed standard library modules and functions the code uses, pinned packages that no longer install on the new Python, the oldest release that does, and whether moving to it breaks the code's calls. `--skip-packages` checks only the standard library.
+- `drift-check typecheck PACKAGE --to VERSION`: runs a type checker (basedpyright) before and after the upgrade and reports only new type errors.
+- `drift-check test PACKAGE --to VERSION`: runs the project's pytest tests against the new version. Reports newly failing tests, new deprecation warnings, and calls into the package that no test executes. `--pytest-args "..."`, `--no-coverage-risk`.
+- `drift-check probe`: optional, for OpenAI-compatible LLM APIs. Checks `chat.completions.create()` calls against the server (needs `OPENAI_API_KEY`), or against built-in rules with `--offline` (no key, nothing sent). `--dry-run`, `--model`, `--base-url`, `--api-key-env`, `--rules FILE`.
+
+Every command accepts `--json-report FILE` and `--sarif FILE`.
+
+## Exit codes
+
+- `0`: no breaking changes found (warnings may be present)
+- `1`: breaking changes found
+- `2`: setup error (package not declared or installed, version not found, sandbox could not be built)
+
+## Typical requests and the command to run
+
+- "Which of my dependencies can I upgrade safely?" -> `uvx py-drift-check outdated`
+- "Will upgrading to Python 3.13 break my code?" -> `uvx py-drift-check python --to 3.13`
+- "Is it safe to upgrade openai / pydantic / X to version Y?" -> `uvx py-drift-check upgrade X --to Y`, then `uvx py-drift-check test X --to Y` if the project has tests
+- "Check this Dependabot PR" -> GitHub Action `IshankGera/drift-check@v0.7.1` with `updates: name==version` lines
+
+## Known limits
+
+- Calls built dynamically (`getattr`, `**kwargs` dictionaries) cannot be checked statically.
+- Methods on the project's own subclasses of a package's classes (for example `.dict()` on a Pydantic model) are not traced by `upgrade`; use `typecheck` and `test`.
+- Behaviour changes with the same signature are only caught by `test`.
+
+## Links
+
+- [README](https://github.com/IshankGera/drift-check/blob/master/README.md)
+- [PyPI](https://pypi.org/project/py-drift-check/)
+- [GitHub Action example for Dependabot](https://github.com/IshankGera/drift-check/blob/master/examples/dependabot-drift-check.yml)

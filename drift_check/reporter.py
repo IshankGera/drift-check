@@ -3,6 +3,7 @@ import os
 from typing import List, Optional
 from rich.console import Console
 from rich.markup import escape
+from rich import box
 from rich.table import Table
 from drift_check.models import Finding
 
@@ -18,7 +19,7 @@ class Reporter:
 
         self.console.print("\n[bold]Drift Check Results:[/bold]")
         
-        table = Table(show_header=True, header_style="bold magenta")
+        table = Table(box=box.ROUNDED, show_header=True, header_style="bold magenta")
         table.add_column("Status", width=10)
         table.add_column("Location", overflow="fold")
         table.add_column("Package")

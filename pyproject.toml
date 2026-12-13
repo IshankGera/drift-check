@@ -1,6 +1,6 @@
 [project]
 name = "py-drift-check"
-version = "0.7.0"
+version = "0.7.1"
 description = "Know which lines of your Python code an upgrade will break, before you upgrade: a dependency or Python itself. Call-site checks, type-check and test diffs, PR comments."
 readme = "README.md"
 requires-python = ">=3.9"
@@ -33,6 +33,8 @@ Issues = "https://github.com/IshankGera/drift-check/issues"
 
 [project.scripts]
 drift-check = "drift_check.cli:run"
+# Same command under the package name, so `uvx py-drift-check ...` works too
+py-drift-check = "drift_check.cli:run"
 
 [dependency-groups]
 dev = ["pytest>=8.0"]
@@ -45,7 +47,7 @@ build-backend = "hatchling.build"
 packages = ["drift_check"]
 
 [tool.hatch.build.targets.sdist]
-include = ["drift_check", "tests", "README.md", "LICENSE", "pyproject.toml"]
+include = ["drift_check", "tests", "README.md", "LICENSE", "pyproject.toml", "llms.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

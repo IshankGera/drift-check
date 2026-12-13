@@ -1,0 +1,64 @@
+# Runs drift-check on every pull request that changes requirements.txt:
+# the BASE branch's versions are installed as the baseline, and every package
+# the PR upgrades is checked against your code. Results are posted as one PR comment.
+name: drift-check
+
+on:
+  pull_request:
+    paths: ["requirements.txt"]
+
+permissions:
+  contents: read
+  pull-requests: write   # for the drift-check comment
+
+jobs:
+  drift-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code BEFORE the change (old versions = baseline)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the current dependencies into .venv
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -r requirements.txt
+
+      - name: List the packages this PR upgrades (name==new version)
+        id: updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh api "repos/$REPO/contents/requirements.txt?ref=$HEAD_SHA" -H "Accept: application/vnd.github.raw" > new-requirements.txt
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+
+          def pins(path):
+              found = {}
+              for line in open(path, encoding="utf-8"):
+                  line = line.split("#")[0].strip()
+                  m = re.match(r"^([A-Za-z0-9_.\-]+)\s*==\s*([^\s;]+)", line)
+                  if m:
+                      found[m.group(1).lower()] = (m.group(1), m.group(2))
+              return found
+
+          old, new = pins("requirements.txt"), pins("new-requirements.txt")
+          changed = [f"{name}=={ver}" for key, (name, ver) in new.items() if key in old and old[key][1] != ver]
+          print("list<<EOF")
+          print("\n".join(changed))
+          print("EOF")
+          print(f"count={len(changed)}")
+          PY
+
+      - name: drift-check
+        if: steps.updates.outputs.count != '0'
+        uses: IshankGera/drift-check@v0.7.1
+        with:
+          updates: ${{ steps.updates.outputs.list }}

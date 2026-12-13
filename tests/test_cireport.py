@@ -35,8 +35,8 @@ def test_render_markdown(run_dir):
     assert body.startswith(cireport.MARKER)
     assert "**1 of 4 upgrade(s) break calls in your code.**" in body
     assert "| `openai` | 0.28.0 → 2.0.0 | ❌ 1 breaking, 1 warning(s) |" in body
-    assert "| `pydantic` | 1.10.13 → 2.9.2 | ⚠️ Safe, 1 warning(s) |" in body
-    assert "| `rich` | 13.7.0 → 15.0.0 | ✅ Safe for your code |" in body
+    assert "| `pydantic` | 1.10.13 → 2.9.2 | ⚠️ No API breaks, 1 warning(s) to review |" in body
+    assert "| `rich` | 13.7.0 → 15.0.0 | ✅ No API breaks in your calls |" in body
     assert "| `broken-setup` | → 9.9 | ⚙️ Not checked" in body
     # errors first, paths relative, pipes escaped, test ids kept
     openai_details = body.split("<b>openai</b>")[1]
@@ -48,7 +48,7 @@ def test_render_markdown(run_dir):
 def test_all_safe_headline(tmp_path):
     (tmp_path / "r.tsv").write_text("rich\t15.0.0\t0\n")
     body = cireport.render_markdown(cireport.load_results(tmp_path / "r.tsv", tmp_path))
-    assert "No breaking changes found in the 1 upgrade(s) checked." in body
+    assert "No API breaks found in the calls your code makes (1 upgrade(s) checked)." in body
 
 
 class FakeGitHub(BaseHTTPRequestHandler):
