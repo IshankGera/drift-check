@@ -4,8 +4,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from drift_check.models import CallSite
 
-# (package_name, class_name), e.g. ("openai", "OpenAI")
-Instance = Tuple[str, str]
+# (package_name, class_name), e.g. ("openai", "OpenAI").
+# For an instance of a user subclass of a package class (class User(BaseModel)) a third
+# element holds the names the user's class defines itself: those are not package API.
+Instance = Tuple[Any, ...]
 
 _NO_LITERAL = object()
 
@@ -70,6 +72,8 @@ class CallSiteVisitor(ast.NodeVisitor):
         self._scopes: List[Tuple[str, Dict[str, Binding]]] = [("module", {})]
         # Per class: {attr: Instance or None}, for self.<attr> inside its methods
         self._class_attrs: List[Dict[str, Optional[Instance]]] = []
+        # Per class: the package class it extends (an Instance with own names), or None
+        self._class_bases: List[Optional[Instance]] = []
         # Name of `self` in the current method (None outside methods)
         self._self_names: List[Optional[str]] = [None]
         # Module-level instances defined in THIS file (exported for cross-file tracing)
@@ -105,6 +109,10 @@ class CallSiteVisitor(ast.NodeVisitor):
     def _instance(self, name: str) -> Optional[Instance]:
         b = self._lookup(name)
         return b[1] if b and b[0] == "instance" else None
+
+    def _subclass(self, name: str) -> Optional[Instance]:
+        b = self._lookup(name)
+        return b[1] if b and b[0] == "subclass" else None
 
     def _self_attr(self, attr: str) -> Optional[Instance]:
         if not self._class_attrs:
@@ -251,13 +259,59 @@ class CallSiteVisitor(ast.NodeVisitor):
         self._record_references(node.decorator_list + node.bases)
         for expr in node.decorator_list + node.bases + [k.value for k in node.keywords]:
             self.visit(expr)
+        base = self._package_base(node)
         self._class_attrs.append(self._collect_self_attrs(node))
+        self._class_bases.append(base)
         self._scopes.append(("class", {}))
         for stmt in node.body:
             self.visit(stmt)
         self._scopes.pop()
+        self._class_bases.pop()
         self._class_attrs.pop()
-        self._bind(node.name, OTHER)
+        self._bind(node.name, ("subclass", base) if base else OTHER)
+
+    def _package_base(self, node: ast.ClassDef) -> Optional[Instance]:
+        """
+        class User(BaseModel) -> ("pydantic", "BaseModel", {names User defines}).
+        Only when every base is a class from the same package (or such a subclass), so a
+        method called on User or its instances that User does not define comes from the package.
+        """
+        if not node.bases or node.keywords and any(k.arg == "metaclass" for k in node.keywords):
+            return None
+        found: Optional[Instance] = None
+        inherited: set = set()
+        for b in node.bases:
+            info: Optional[Instance] = None
+            if isinstance(b, ast.Name) and self._subclass(b.id):
+                parent = self._subclass(b.id)
+                info = parent[:2]
+                inherited |= set(parent[2])
+            else:
+                resolved = self._resolve_call(b) if isinstance(b, (ast.Name, ast.Attribute)) else None
+                if resolved and resolved[2] == "constructor":
+                    info = (resolved[0], resolved[1])
+            if info is None or (found and found[0] != info[0]):
+                return None
+            found = found or info
+        return (found[0], found[1], frozenset(self._own_names(node) | inherited))
+
+    @staticmethod
+    def _own_names(cls: ast.ClassDef) -> set:
+        names = set()
+        for stmt in cls.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(stmt.name)
+            elif isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    names.update(CallSiteVisitor._target_names(t))
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                names.add(stmt.target.id)
+        for method in cls.body:
+            if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for n in ast.walk(method):
+                    if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Store):
+                        names.add(n.attr)  # self.x = ... anywhere in the class
+        return names
 
     def _collect_self_attrs(self, cls: ast.ClassDef) -> Dict[str, Optional[Instance]]:
         """
@@ -324,17 +378,24 @@ class CallSiteVisitor(ast.NodeVisitor):
         if not isinstance(node, ast.Call):
             return None
         func = node.func
+        if isinstance(func, ast.Name) and self._subclass(func.id):
+            return self._subclass(func.id)  # User(...) where class User(BaseModel)
         if isinstance(func, ast.Name):
             imported = self._import(func.id)
-            if imported and imported[1] and imported[1].split(".")[-1][:1].isupper():
-                return imported
+            if imported and imported[1]:
+                package, path = imported
+                if path.split(".")[-1][:1].isupper():
+                    return imported
+                return package, path + "()"   # engine = create_engine(...): what it returns
         elif isinstance(func, ast.Attribute):
             base, parts = _attribute_chain(func)
-            if isinstance(base, ast.Name) and parts[-1][:1].isupper():
+            if isinstance(base, ast.Name) and not self._instance(base.id):
                 imported = self._import(base.id)
                 if imported:
                     package, path = imported
-                    return package, self._join(path, *parts)
+                    if parts[-1][:1].isupper():
+                        return package, self._join(path, *parts)
+                    return package, self._join(path, *parts) + "()"
         return None
 
     def _assign(self, targets: List[ast.expr], value: Optional[ast.expr]):
@@ -406,8 +467,8 @@ class CallSiteVisitor(ast.NodeVisitor):
         `class C(SafeConfigParser)`): they must still exist in the target version.
         """
         for expr in exprs:
-            if not isinstance(expr, (ast.Name, ast.Attribute)):
-                continue  # calls such as @lru_cache(maxsize=1) are recorded by visit_Call
+            if not isinstance(expr, ast.Name):
+                continue  # attributes: visit_Attribute; calls such as @lru_cache(maxsize=1): visit_Call
             resolved = self._resolve_call(expr)
             if resolved:
                 package_name, method_name, _ = resolved
@@ -447,7 +508,33 @@ class CallSiteVisitor(ast.NodeVisitor):
                     statement_line=self._statement_line,
                 )
             )
-        self.generic_visit(node)
+        # The callee itself was handled above: only visit what it is called on (e.g. a
+        # constructor call in Client().x.y()), then the arguments.
+        if isinstance(node.func, ast.Attribute):
+            self.visit(_attribute_chain(node.func)[0])
+        else:
+            self.visit(node.func)
+        for arg in node.args:
+            self.visit(arg)
+        for kw in node.keywords:
+            self.visit(kw.value)
+
+    def visit_Attribute(self, node: ast.Attribute):
+        """
+        Module attributes used without calling them: np.float_, np.NaN, pkg.errors.SomeError
+        in `except`, annotations, default values. They must still exist after the upgrade.
+        """
+        base, parts = _attribute_chain(node)
+        if isinstance(node.ctx, ast.Load) and isinstance(base, ast.Name) and self._import(base.id) \
+                and not self._instance(base.id):
+            package, path = self._import(base.id)
+            self.call_sites.append(CallSite(
+                file_path=self.file_path, line_number=node.lineno, package_name=package,
+                method_name=self._join(path, *parts), kwargs_passed=[], has_dynamic_kwargs=False,
+                kind="reference", statement_line=self._statement_line,
+            ))
+            return
+        self.visit(base)
 
     @staticmethod
     def _is_class_name(name: str) -> bool:
@@ -462,6 +549,7 @@ class CallSiteVisitor(ast.NodeVisitor):
                 package, path = imported
                 kind = "constructor" if self._is_class_name(path.split(".")[-1]) else "call"
                 return package, path, kind
+            # User(...) for class User(BaseModel): its own __init__ may differ, so not checked
             return None
 
         if not isinstance(func, ast.Attribute):
@@ -475,6 +563,13 @@ class CallSiteVisitor(ast.NodeVisitor):
                 # self.client.chat.completions.create(...)
                 instance = self._self_attr(parts[0])
                 parts = parts[1:]
+            elif base.id == self_name and parts and self._class_bases and self._class_bases[-1] \
+                    and parts[0] not in self._class_attrs[-1]:
+                # self.dict() inside class User(BaseModel)
+                instance = self._class_bases[-1]
+            elif self._subclass(base.id):
+                # User.parse_obj(...) for class User(BaseModel)
+                instance = self._subclass(base.id)
             elif self._instance(base.id):
                 # client.chat.completions.create(...)
                 instance = self._instance(base.id)
@@ -493,7 +588,9 @@ class CallSiteVisitor(ast.NodeVisitor):
 
         if not instance or not parts:
             return None
-        package_name, class_path = instance
+        if len(instance) > 2 and parts[0] in instance[2]:
+            return None  # defined by the user's own subclass, not by the package
+        package_name, class_path = instance[0], instance[1]
         return package_name, self._join(class_path, *parts), "call"
 
 

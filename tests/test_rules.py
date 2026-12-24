@@ -178,4 +178,5 @@ def test_needs_baseline():
     assert RuleEngine.needs_baseline(pcall(), sig(unknown=True, code="METHOD_NOT_FOUND"))
     assert RuleEngine.needs_baseline(pcall(0, ["x"]), sig(params=["a"]))
     assert not RuleEngine.needs_baseline(pcall(0, ["a"]), sig(params=["a"]))
-    assert not RuleEngine.needs_baseline(pcall(0, ["x"]), sig(params=["a"], varkw=True))
+    # unverifiable via **kwargs: compared with today so unchanged **kwargs calls are not reported
+    assert RuleEngine.needs_baseline(pcall(0, ["x"]), sig(params=["a"], varkw=True))

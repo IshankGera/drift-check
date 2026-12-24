@@ -8,7 +8,8 @@
 **Know which lines of your Python code an upgrade will break, before you upgrade: a dependency, or Python itself.**
 
 ```bash
-uvx py-drift-check outdated          # no install needed: run it in your project folder
+uvx py-drift-check outdated                    # no install needed: run it in your project folder
+uvx py-drift-check upgrade numpy --find-safe   # newest version that does not break your code
 ```
 
 ![drift-check outdated: one table showing which dependency upgrades break your code](https://raw.githubusercontent.com/IshankGera/drift-check/master/docs/demo-outdated.png)
@@ -40,6 +41,25 @@ uvx py-drift-check outdated
 
 Every declared dependency with a newer release, checked against your code in one run.
 
+### Find the newest version you can upgrade to safely
+
+```bash
+uvx py-drift-check upgrade numpy --find-safe
+```
+
+Searches the releases between your version and the latest (a few sandboxes, not one per release) and tells you the newest one with no API breaks in your calls, plus what to change to go past it:
+
+```text
+  numpy 2.5.5: ❌ 6 breaking
+  numpy 2.2.6: ❌ 4 breaking
+  numpy 2.0.2: ❌ 4 breaking
+
+No newer release of numpy up to 2.5.5 keeps your calls working.
+First release line that breaks your calls: 2.0.2. What to change to go past it:
+│ ❌ ERROR │ app.py:4 │ 'float_' no longer exists in the target version. `np.float_` was removed in the
+│          │          │ NumPy 2.0 release. Use `np.float64` instead.
+```
+
 ### Check if upgrading Python (e.g. to 3.13) breaks your code
 
 ```bash
@@ -56,14 +76,30 @@ uvx py-drift-check upgrade openai --to 1.50.0
 
 Flags calls such as `openai.ChatCompletion.create` that were removed, through clients created anywhere in your code (`self.client`, imported clients, chained calls). For server-side changes the SDK cannot see, such as `max_tokens` on reasoning models, see [`probe`](#-probe-server-side-checks-for-llm-apps-optional).
 
+### Upgrade NumPy 1.x → 2.x safely
+
+```bash
+uvx py-drift-check upgrade numpy --to 2.2
+```
+
+Reports the aliases and functions NumPy 2 removed wherever your code uses them, called or not (`np.float_`, `np.NaN`, `np.round_`, `np.product`, ...), with NumPy's own replacement hint, and the ones it deprecated (`np.in1d`, `np.trapz`).
+
 ### Upgrade Pydantic v1 → v2 safely
 
 ```bash
-uvx py-drift-check upgrade pydantic --to 2.9.2    # removed and deprecated module-level APIs
+uvx py-drift-check upgrade pydantic --to 2.9.2    # removed and deprecated APIs, including on your models
 uvx py-drift-check test pydantic --to 2.9.2       # runs your tests on v2: failures and deprecation warnings
 ```
 
-`upgrade` reports module-level functions and decorators that v2 removed or deprecated, such as `parse_obj_as` and `@validator`. Methods on **your own** models (`User.parse_obj(...)`, `.dict()`) still work in v2 but are deprecated, and are not reported yet. Run your tests in v2 with `drift-check test`, and read the Pydantic migration guide alongside.
+`upgrade` follows your own models: `User.parse_obj(...)`, `user.dict()`, `.json()`, `.copy()` and `User.schema()` on a `class User(BaseModel)` are reported with Pydantic's replacement (`model_validate`, `model_dump`, ...), as are `parse_obj_as` and `@validator`. Methods your model defines itself are left alone. These v1 methods still work in v2 but are deprecated, so they are warnings; run your tests in v2 with `drift-check test` too.
+
+### Upgrade SQLAlchemy 1.4 → 2.0 safely
+
+```bash
+uvx py-drift-check upgrade sqlalchemy --to 2.0.36
+```
+
+Reports removed arguments such as `MetaData(bind=...)` and methods removed from objects that factory functions return, such as `engine.execute()` on `engine = create_engine(...)`. Changes in what an argument may contain (`select([...])` → `select(...)`) are not API changes it can see: run `drift-check test` for those.
 
 ### Check any package before upgrading
 
@@ -77,10 +113,10 @@ Works for any package on PyPI, or a local wheel with `--local-wheel` for interna
 
 | Command | What it checks | Needs |
 |---|---|---|
-| `drift-check upgrade` | Your calls against the new version's API: removed methods and imports, removed/renamed keyword arguments, new required arguments, positional-argument changes, deprecations | Nothing extra. Fast, never runs your code |
+| `drift-check upgrade` | Your calls against the new version's API: removed methods, attributes and imports, removed/renamed keyword arguments, new required arguments, positional-argument changes, deprecations. `--find-safe` finds the newest version that works | Nothing extra. Fast, never runs your code |
 | `drift-check python` | Upgrading Python itself: removed standard library modules and functions you use, pinned packages that no longer install (and the oldest release that does), and whether moving to it breaks your calls | Nothing extra. `uv` downloads the target Python |
-| `drift-check outdated` | Every dependency with a newer release, in one run: which upgrades break your calls and which do not | Nothing extra |
-| `drift-check typecheck` | Runs a type checker before and after the upgrade and reports **only new** type errors. Catches cases the call check cannot see, such as methods on your own subclasses of the package's classes | Your project's dependencies (copied into a sandbox) |
+| `drift-check outdated` | Every dependency with a newer release, in one run: which upgrades break your calls and which do not. `--pinned` checks pins you raised instead (pre-commit) | Nothing extra |
+| `drift-check typecheck` | Runs a type checker before and after the upgrade and reports **only new** type errors. Catches cases the call check cannot see, such as objects passed between functions | Your project's dependencies (copied into a sandbox) |
 | `drift-check test` | Runs your tests with the new version and compares with today: newly failing tests, new deprecation warnings, and calls into the package that **no test runs** | `pytest` tests |
 | `drift-check probe` | Optional add-on for LLM apps: checks `chat.completions.create()` calls against the provider's server, or against built-in rules with `--offline` | An API key, except with `--offline` |
 
@@ -99,7 +135,10 @@ To point at a different interpreter than the project's virtual environment, set 
 ```bash
 drift-check python --to 3.13
 drift-check outdated
+drift-check outdated --pinned               # pins raised in requirements vs. what is installed
+drift-check upgrade openai                  # --to defaults to the latest release
 drift-check upgrade openai --to 2.0.0
+drift-check upgrade numpy --find-safe
 drift-check typecheck pydantic --to 2.9.2
 drift-check test openai --to 2.0.0 --pytest-args "tests/unit"
 drift-check probe --offline
@@ -128,7 +167,7 @@ $ drift-check python --to 3.13                      # project currently on Pytho
 │ ❌ ERROR │ app.py:6  │ Module 'distutils.version' is not available in Python 3.13 (it is in 3.9 today).
 │ ❌ ERROR │ app.py:3  │ Module 'imp' is not available in Python 3.13 (it is in 3.9 today).
 │ ❌ ERROR │ app.py:13 │ Method 'getargspec' no longer exists in the target version.
-│ ❌ ERROR │ app.py:24 │ 'coroutine' no longer exists in the target version (used as a decorator or base class).
+│ ❌ ERROR │ app.py:24 │ 'coroutine' no longer exists in the target version.
 │ ❌ ERROR │ app.py:18 │ Required parameter 'Loader' is not passed (it is required in the target version).
 ```
 
@@ -152,14 +191,30 @@ $ drift-check python --to 3.13                      # project currently on Pytho
 
 Checks every declared dependency against its latest stable release. `--only NAME` limits it to some packages, and `--details` prints every finding. Exits `1` if any upgrade breaks your code.
 
+`--pinned` checks the versions pinned in your requirements (`numpy==2.2.0`) that are newer than what is installed. That is the moment you bump a pin, before installing it.
+
+## 🪝 pre-commit hook
+
+Block a commit that raises a pin to a version your code is not ready for. In `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/IshankGera/drift-check
+    rev: v0.8.0
+    hooks:
+      - id: drift-check-pins
+```
+
+It runs only when a `requirements*.txt` / `.in` file or `pyproject.toml` changes, uses your project's `.venv` (the versions still installed) as the baseline, and prints where each raised pin breaks your code.
+
 ## 🔬 `upgrade`: how it works
 
 1. **Baseline check:** confirms the installed version matches your declared dependency.
 2. **Import names:** finds the modules the package provides from its own metadata, so `pyyaml` is matched to `import yaml`, `pillow` to `PIL`, `beautifulsoup4` to `bs4`, and so on.
-3. **AST scan:** reads your code without running it and records every call into the package: module functions, `from pkg import fn` imports, aliased and deep imports, constructors, and client objects (`client = OpenAI()`, `self.client`, clients imported from another module, and chained calls).
+3. **AST scan:** reads your code without running it and records every use of the package: module functions, `from pkg import fn` imports, aliased and deep imports, attributes used without a call (`np.float_`, `except openai.APIError`), constructors, client objects (`client = OpenAI()`, `self.client`, clients imported from another module, chained calls), objects returned by factory functions (`engine = create_engine(...)`, followed through their return type hints), and your own subclasses of the package's classes (`class User(BaseModel)`: `User.parse_obj(...)`, `user.dict()`, `self.json()`).
 4. **Sandbox:** installs the target version into a temporary virtual environment with `uv`.
 5. **Signature check:** inspects the real signatures in the sandbox, following type hints through chains like `client.chat.completions.create`, including lazily imported types.
-6. **Compare with today:** argument problems are reported only if your current version accepts the call and the new one does not, so nothing that is already broken (or misread) shows up as noise.
+6. **Compare with today:** problems are reported only if your current version does not have them too, so nothing that is already broken, misread, or simply impossible to inspect (C functions, `**kwargs` pass-through) shows up as noise.
 
 ```text
 │ ❌ ERROR │ app.py:1 │ mock_sdk │ Import 'old_method' from 'mock_sdk' no longer exists in the target version.
@@ -188,7 +243,7 @@ permissions:
   pull-requests: write        # for the comment
 
 steps:
-  - uses: IshankGera/drift-check@v0.7.1
+  - uses: IshankGera/drift-check@v0.8.0
     with:
       updates: |
         openai==2.0.0
@@ -217,10 +272,10 @@ Every command also accepts `--json-report report.json` and `--sarif report.sarif
 To see findings in the repository's **Security → Code scanning** tab, upload the SARIF files the Action writes:
 
 ```yaml
-- uses: IshankGera/drift-check@v0.7.1
+- uses: IshankGera/drift-check@v0.8.0
   with:
     updates: openai==2.0.0
-- uses: github/codeql-action/upload-sarif@v3
+- uses: github/codeql-action/upload-sarif@v4
   if: always()
   with:
     sarif_file: .
@@ -244,12 +299,28 @@ drift-check probe --base-url https://api.groq.com/openai/v1 --api-key-env GROQ_A
 
 **Probe limits:** chat completions only, OpenAI-style `Bearer` auth (Azure OpenAI is not supported yet), and one base URL per run. Offline rules only know what is in the rules file.
 
+## 🤖 Using it from an AI coding assistant
+
+Coding agents (Claude Code, Cursor, Copilot, Codex, ...) can run drift-check before they bump a dependency. Add this to your `AGENTS.md`, `CLAUDE.md` or rules file:
+
+```markdown
+Before changing a dependency version in requirements*.txt or pyproject.toml, run
+`uvx py-drift-check upgrade <package> --to <version>` from the project root and fix every ❌ ERROR it
+reports (warnings are deprecations). To pick a version, run `uvx py-drift-check upgrade <package> --find-safe`.
+Before moving to a new Python version, run `uvx py-drift-check python --to <version>`.
+Exit code 0 = safe, 1 = breaking changes, 2 = setup problem. Add `--json-report out.json` for
+machine-readable findings.
+```
+
+[`llms.txt`](llms.txt) describes every command for tools that read it.
+
 ## ⚠️ Known limitations
 
 This tool is an alpha.
 
 * **Dynamic code:** calls built with `getattr`, dictionaries passed as `**kwargs`, or `*args` cannot be checked statically (`typecheck` and `test` help here).
-* **Objects passed around:** clients passed in as function arguments or returned from functions are not traced by `upgrade` (`typecheck` covers them).
+* **Objects passed around:** clients passed in as function arguments are not traced by `upgrade`, and objects returned by functions only when the function has a return type hint (`typecheck` covers the rest).
+* **Argument values:** `upgrade` checks which arguments are passed, not what they contain (`select([t])` → `select(t)` in SQLAlchemy 2.0). `test` catches those.
 * **Behaviour changes:** a function that keeps its signature but behaves differently is only caught by `test`.
 * **Deprecations:** detected from `@deprecated` markers and unconditional `warnings.warn(..., DeprecationWarning)` calls. Warnings raised only for some arguments are not reported by `upgrade` (they show up in `test`).
 

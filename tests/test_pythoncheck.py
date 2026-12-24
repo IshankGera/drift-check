@@ -130,6 +130,6 @@ def test_reference_rules():
     missing = SignatureDefinition("asyncio", "coroutine", [], True, False, "METHOD_NOT_FOUND")
     ok = SignatureDefinition("asyncio", "coroutine", ["func"], False)
     [f] = RuleEngine().evaluate(ref, missing, baseline=ok)
-    assert f.severity == "ERROR" and "decorator or base class" in f.message
+    assert f.severity == "ERROR" and "no longer exists" in f.message
     assert RuleEngine().evaluate(ref, missing, baseline=missing) == []
     assert RuleEngine().evaluate(ref, ok) == []  # existing reference: no argument checks
