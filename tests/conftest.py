@@ -5,7 +5,7 @@ import textwrap
 
 import pytest
 
-from drift_check.signatures import INLINE_WORKER
+from drift_check.signatures import INLINE_WORKER, _results
 
 FAKE_SDK = {
     "fakesdk/__init__.py": """
@@ -155,7 +155,7 @@ def worker(sdk_dir):
             capture_output=True, text=True, cwd=sdk_dir,
         )
         assert out.returncode == 0, out.stderr
-        return json.loads(out.stdout.strip().splitlines()[-1])
+        return _results(out.stdout)[-1]
     return run
 
 

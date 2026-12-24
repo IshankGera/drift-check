@@ -8,6 +8,11 @@ Issue = Tuple[str, str]
 
 
 
+def _display(path: str) -> str:
+    """create_engine().execute -> create_engine(...).execute (the object a factory returns)."""
+    return path.replace("()", "(...)")
+
+
 class RuleEngine:
     def evaluate(
         self,
@@ -30,12 +35,12 @@ class RuleEngine:
             return self._evaluate_import(call, sig, baseline, finding)
 
         if call.kind == "reference":
-            # Used as a decorator or base class, not called here: it only has to exist
+            # Used without calling it (np.float_, a decorator, a base class): it only has to exist
             if sig.error_code == "METHOD_NOT_FOUND":
                 if baseline is not None and baseline.error_code == "METHOD_NOT_FOUND":
-                    return []
-                return [finding("ERROR", f"'{sig.method_name}' no longer exists in the target version "
-                                         f"(used as a decorator or base class).")]
+                    return []  # did not resolve today either: only report what the upgrade removes
+                return [finding("ERROR", f"'{sig.method_name}' no longer exists in the target version."
+                                         + self._hint(sig))]
             return self._deprecation(sig, baseline, finding)
 
         findings: List[Finding] = []
@@ -45,14 +50,18 @@ class RuleEngine:
             if sig.error_code == "METHOD_NOT_FOUND":
                 if baseline is not None and baseline.error_code == "METHOD_NOT_FOUND":
                     return []  # does not resolve today either: already broken, or not really a package call
-                return [finding("ERROR", f"Method '{sig.method_name}' no longer exists in the target version.")]
+                return [finding("ERROR", f"Method '{_display(sig.method_name)}' no longer exists in the target version."
+                                         + self._hint(sig))]
+            if baseline is not None and baseline.is_unknown and baseline.error_code == sig.error_code:
+                # Could not be inspected today either (e.g. a C function): nothing the upgrade changed
+                return self._deprecation(sig, baseline, finding)
             if sig.error_code == "PACKAGE_NOT_INSTALLED":
                 findings.append(finding("WARNING", f"Failed to inspect target sandbox for '{sig.package_name}'."))
             elif sig.error_code == "IMPORT_FAILED":
                 findings.append(finding("WARNING", f"'{sig.package_name}' could not be imported in the target sandbox. "
                                                    f"Cannot verify '{sig.method_name}'."))
             elif sig.error_code == "UNRESOLVED":
-                findings.append(finding("WARNING", f"Could not resolve '{sig.method_name}' through an instance attribute "
+                findings.append(finding("WARNING", f"Could not resolve '{_display(sig.method_name)}' through an instance attribute "
                                                    f"without type hints. (Confidence: LOW)"))
             elif sig.error_code == "SIGNATURE_UNAVAILABLE":
                 findings.append(finding("WARNING", "Signature unavailable in target version. Cannot verify compatibility."))
@@ -76,6 +85,9 @@ class RuleEngine:
             if kwarg in sig.valid_parameters:
                 continue
             if sig.accepts_kwargs:
+                if baseline is not None and not baseline.is_unknown and baseline.accepts_kwargs \
+                        and kwarg not in baseline.valid_parameters:
+                    continue  # passed through **kwargs today too: the upgrade changed nothing here
                 # Constructors with **kwargs (e.g. data models) would be all noise
                 if call.kind != "constructor":
                     findings.append(finding("WARNING", f"Parameter '{kwarg}' could not be verified. "
@@ -114,6 +126,14 @@ class RuleEngine:
         return issues
 
     @staticmethod
+    def _hint(sig) -> str:
+        """The library's own removal message (e.g. NumPy 2: "Use np.float64 instead.")."""
+        if not sig.removal_hint:
+            return ""
+        hint = " ".join(sig.removal_hint.split())
+        return " " + (hint[:197] + "..." if len(hint) > 200 else hint)
+
+    @staticmethod
     def _deprecation(sig, baseline, finding) -> List[Finding]:
         if not sig.deprecated:
             return []
@@ -144,10 +164,13 @@ class RuleEngine:
         """True when the target version shows a problem that must be confirmed against today's version."""
         if sig.error_code == "METHOD_NOT_FOUND" or sig.deprecated:
             return True
-        if call.kind in ("import", "reference") or sig.is_unknown:
+        if call.kind in ("import", "reference"):
             return False
-        if not sig.accepts_kwargs and any(k not in sig.valid_parameters for k in call.kwargs_passed):
-            return True
+        if sig.is_unknown:
+            # A warning that may just mean "cannot inspect": compare with today's version
+            return sig.error_code in ("SIGNATURE_UNAVAILABLE", "UNSUPPORTED_CALLABLE", "UNRESOLVED")
+        if any(k not in sig.valid_parameters for k in call.kwargs_passed):
+            return True  # removed, or only verifiable by comparing with today's **kwargs
         return bool(RuleEngine.argument_issues(call, sig))
 
 

@@ -151,8 +151,8 @@ def uncovered_call_sites(call_sites: Iterable[CallSite], executed: Dict[str, Set
     """Calls into the package on lines that no test executed."""
     result = []
     for call in call_sites:
-        if call.kind == "import":
-            continue
+        if call.kind in ("import", "reference"):
+            continue  # names that are only looked up (or used in an except clause) are not calls
         lines = executed.get(os.path.realpath(call.file_path))
         # Coverage reports a multi-line statement by its first line only
         if lines is None or (call.line_number not in lines and call.statement_line not in lines):

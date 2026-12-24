@@ -1,12 +1,12 @@
 [project]
 name = "py-drift-check"
-version = "0.7.1"
+version = "0.8.0"
 description = "Know which lines of your Python code an upgrade will break, before you upgrade: a dependency or Python itself. Call-site checks, type-check and test diffs, PR comments."
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 authors = [{ name = "Ishank Gera", email = "geraishank09@gmail.com" }]
-keywords = ["dependencies", "upgrade", "api-drift", "breaking-changes", "static-analysis", "ci", "type-checking", "testing", "openai", "llm"]
+keywords = ["dependencies", "upgrade", "api-drift", "breaking-changes", "static-analysis", "ci", "type-checking", "testing", "pre-commit", "dependabot", "migration", "numpy", "pydantic", "sqlalchemy", "openai", "llm"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -30,6 +30,7 @@ dependencies = [
 Homepage = "https://github.com/IshankGera/drift-check"
 Repository = "https://github.com/IshankGera/drift-check"
 Issues = "https://github.com/IshankGera/drift-check/issues"
+Changelog = "https://github.com/IshankGera/drift-check/blob/master/CHANGELOG.md"
 
 [project.scripts]
 drift-check = "drift_check.cli:run"
@@ -47,7 +48,7 @@ build-backend = "hatchling.build"
 packages = ["drift_check"]
 
 [tool.hatch.build.targets.sdist]
-include = ["drift_check", "tests", "README.md", "LICENSE", "pyproject.toml", "llms.txt"]
+include = ["drift_check", "tests", "README.md", "LICENSE", "pyproject.toml", "llms.txt", "CHANGELOG.md", ".pre-commit-hooks.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

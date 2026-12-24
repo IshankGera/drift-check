@@ -1,4 +1,6 @@
+import json
 import os
+from dataclasses import asdict
 import sys
 import shlex
 import tempfile
@@ -20,7 +22,7 @@ from drift_check.scanner import ProjectScanner
 from drift_check.analyzer import ASTAnalyzer
 from drift_check.signatures import SignatureResolver, SandboxError
 from drift_check import cireport, importnames, probe as probe_mod, pythoncheck
-from drift_check import testrun, typecheck as typecheck_mod
+from drift_check import findsafe, testrun, typecheck as typecheck_mod
 from drift_check.fullenv import ProjectSandbox, project_pythonpath
 from drift_check.rules import RuleEngine, suppress_consequences
 from drift_check.reporter import Reporter
@@ -119,9 +121,107 @@ def resolve_target(package: str, to_version: str, local_wheel: Optional[str]) ->
         console.print(f"\n[dim]Bypassing PyPI, using local wheel {local_wheel}...[/dim]")
     else:
         console.print(f"\n[dim]Resolving target version '{to_version}' on PyPI...[/dim]")
-        resolved = PyPIResolver(package).resolve(to_version)
+        if to_version.strip().lower() == "latest":
+            resolved = latest_release(package)
+            if not resolved:
+                console.print(f"[bold red]❌ Error:[/bold red] Could not look up the latest release of "
+                              f"'{package}' on PyPI. Pass --to <version>.")
+                raise typer.Exit(code=EXIT_TOOL_ERROR)
+        else:
+            resolved = PyPIResolver(package).resolve(to_version)
     console.print(f"[green]✓ Target resolved:[/green] {resolved}")
     return resolved
+
+
+def run_find_safe(package: str, target: str, project_python: str, call_sites, verbose: bool,
+                  json_report: Optional[str]):
+    """drift-check upgrade <pkg> --find-safe: newest release up to `target` that keeps your calls working."""
+    installed = BASELINE_VERSIONS.get(package)
+    releases = pythoncheck.pypi_release_files(package)
+    candidates = findsafe.upgrade_candidates(releases, installed, target)
+    if not candidates or Version(target) <= Version(installed):
+        console.print(f"[yellow]{target} is not newer than the installed {installed}: nothing to search.[/yellow]")
+        return
+    console.print(f"\n[dim]{len(candidates)} release line(s) between {installed} and {target}; "
+                  f"checking a few of them (binary search)...[/dim]")
+
+    def check(version: str) -> findsafe.VersionResult:
+        try:
+            found = check_calls(package, version, None, project_python, call_sites, verbose)
+        except SandboxError as e:
+            first = str(e).splitlines()[0] if str(e) else "setup error"
+            return findsafe.VersionResult(version, None, note=first)
+        errors = sum(1 for f in found if f.severity == "ERROR")
+        warnings = sum(1 for f in found if f.severity == "WARNING")
+        return findsafe.VersionResult(version, errors > 0, errors, warnings, findings=found)
+
+    def log(r: findsafe.VersionResult):
+        if r.breaking is None:
+            console.print(f"  {package} {r.version}: [yellow]not checked[/yellow] ({escape(r.note)})")
+        elif r.breaking:
+            console.print(f"  {package} {r.version}: [red]❌ {r.errors} breaking[/red]")
+        else:
+            extra = f", {r.warnings} warning(s)" if r.warnings else ""
+            console.print(f"  {package} {r.version}: [green]✓ no API breaks{extra}[/green]")
+
+    safe, first_breaking, results = findsafe.newest_safe(candidates, check, log)
+
+    console.print()
+    safe_result = next((r for r in results if r.version == safe), None)
+    warn_note = ""
+    if safe_result and safe_result.warnings:
+        warn_note = (f" It has {safe_result.warnings} warning(s) to review (deprecations): "
+                     f"run `drift-check upgrade {package} --to {safe}` to see them.")
+    if safe == target:
+        console.print(f"[bold green]✓ {package} {target} does not break your calls.[/bold green]"
+                      + (f"[yellow]{warn_note}[/yellow]" if warn_note else
+                         " [green]You can upgrade straight to it.[/green]"))
+    elif safe:
+        console.print(f"[bold green]✓ Newest safe upgrade: {package} {safe}[/bold green] "
+                      f"[dim](from {installed}; no API breaks in your calls)[/dim]"
+                      + (f"[yellow]{warn_note}[/yellow]" if warn_note else ""))
+    else:
+        console.print(f"[bold red]No newer release of {package} up to {target} keeps your calls working.[/bold red]")
+    if first_breaking:
+        console.print(f"[dim]First release line that breaks your calls: {first_breaking}. "
+                      f"What to change to go past it:[/dim]")
+        breaking = next((r for r in results if r.version == first_breaking), None)
+        if breaking and breaking.findings:
+            Reporter().generate_console_report(
+                [f for f in breaking.findings if f.severity == "ERROR"], label=f"{package} {first_breaking}")
+        elif breaking and breaking.breaking is None:
+            console.print(f"[yellow]{first_breaking} could not be installed or checked: {escape(breaking.note)}[/yellow]")
+
+    if json_report:
+        data = {
+            "package": package, "installed": installed, "target": target,
+            "newest_safe": safe, "first_breaking": first_breaking,
+            "checked": [{"version": r.version, "breaking": r.breaking, "errors": r.errors,
+                         "warnings": r.warnings, "note": r.note} for r in results],
+            "findings": [asdict(f) for r in results if r.version == first_breaking for f in r.findings],
+        }
+        with open(json_report, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        console.print(f"[dim]JSON report saved to {json_report}[/dim]")
+
+    if not safe:
+        raise typer.Exit(code=EXIT_BREAKING)
+
+
+def exact_pin(spec: str) -> Optional[str]:
+    """'numpy==1.2.3' / '==1.2.3' -> '1.2.3'; None for ranges, wildcards and unpinned."""
+    from packaging.requirements import InvalidRequirement, Requirement
+    text = (spec or "").strip()
+    if text[:1] in "=<>!~":
+        text = "x" + text
+    try:
+        specifiers = list(Requirement(text).specifier)
+    except InvalidRequirement:
+        return None
+    if len(specifiers) == 1 and specifiers[0].operator in ("==", "===") \
+            and "*" not in specifiers[0].version:
+        return specifiers[0].version
+    return None
 
 
 def import_fallback(package: str) -> str:
@@ -150,6 +250,12 @@ def check_calls(package: str, version: str, local_wheel: Optional[str], project_
     )
     rule_engine = RuleEngine()
     findings = []
+    # One interpreter run for all lookups in the target version, and one in today's version
+    sig_resolver.prefetch("target", [(c.package_name, c.method_name) for c in call_sites])
+    sig_resolver.prefetch("baseline", [
+        (c.package_name, c.method_name) for c in call_sites
+        if RuleEngine.needs_baseline(c, sig_resolver.resolve(c.package_name, c.method_name))
+    ])
     for call in call_sites:
         sig = sig_resolver.resolve(call.package_name, call.method_name)
         baseline = None
@@ -177,9 +283,14 @@ def main(
 def upgrade(
     package: str = typer.Argument(..., help="The package to analyze (e.g., openai)"),
     to_version: str = typer.Option(
-        ...,
+        "latest",
         "--to",
-        help="Target version to check against (e.g., 15)"
+        help="Target version to check against (e.g. 2.0). Default: the latest release."
+    ),
+    find_safe: bool = typer.Option(
+        False,
+        "--find-safe",
+        help="Find the newest version up to --to that does not break your calls."
     ),
     local_wheel: str = typer.Option(
         None,
@@ -222,6 +333,14 @@ def upgrade(
 
     resolved_target = resolve_target(package, to_version, local_wheel)
 
+    if find_safe:
+        if local_wheel:
+            console.print("[bold red]❌ Error:[/bold red] --find-safe checks releases from PyPI; "
+                          "it cannot be combined with --local-wheel.")
+            raise typer.Exit(code=EXIT_TOOL_ERROR)
+        run_find_safe(package, resolved_target, project_python, call_sites, verbose, json_report)
+        return
+
     console.print(f"\n[dim]Building isolated sandbox for {package}=={resolved_target}...[/dim]")
     n_imports = sum(1 for c in call_sites if c.kind == "import")
     console.print(f"[dim]Checking {len(call_sites) - n_imports} call(s) and {n_imports} import(s)...[/dim]")
@@ -247,6 +366,11 @@ def outdated(
         None, "--only", help="Only check these packages (repeat the option for several)."
     ),
     details: bool = typer.Option(False, "--details", help="Also print every finding for each package."),
+    pinned: bool = typer.Option(
+        False, "--pinned",
+        help="Check the versions pinned in your requirements (==) that are newer than what is "
+             "installed, instead of the latest releases. For pre-commit hooks and pin-bump PRs."
+    ),
     json_report: str = typer.Option(
         None, "--json-report", help="Also write all findings to this JSON file (for CI)."
     ),
@@ -258,9 +382,11 @@ def outdated(
     Check every outdated dependency at once: which upgrades are safe for your code, and which break it.
 
     For each declared dependency with a newer release on PyPI, runs the same check as `upgrade`
-    against the latest version and prints one summary table.
+    against the latest version and prints one summary table. With --pinned, checks the pins you
+    raised in requirements files against the versions still installed.
     """
-    console.print("[bold blue]Checking your outdated dependencies...[/bold blue]")
+    console.print("[bold blue]Checking your " + ("raised pins" if pinned else "outdated dependencies")
+                  + "...[/bold blue]")
     project_python = EnvironmentDetector(".").find_python_executable()
     declared = DependencyDeclarationResolver(".").declared()
     if only:
@@ -278,17 +404,33 @@ def outdated(
     up_to_date = 0
     for name in sorted(declared):
         spec = declared[name]
-        with console.status(f"[dim]{name}: looking up versions...[/dim]"):
-            baseline = baseline_resolver.resolve(name, spec)
-            installed = baseline.installed_version
-            if baseline.status == BaselineStatus.NOT_INSTALLED:
-                rows.append((name, "-", "-", "-", "[yellow]skipped: not installed[/yellow]"))
+        if pinned:
+            pin = exact_pin(spec)
+            installed = baseline_resolver.get_installed_version(name) if pin else None
+            if not pin or not installed:
+                if pin:
+                    rows.append((name, "-", pin, "-", "[yellow]skipped: not installed[/yellow]"))
                 continue
-            if baseline.status != BaselineStatus.MATCH:
-                rows.append((name, installed or "-", "-", "-",
-                             "[yellow]skipped: installed version does not match the declaration[/yellow]"))
+            try:
+                raised = Version(pin) > Version(installed)
+            except InvalidVersion:
+                raised = False
+            if not raised:
+                up_to_date += 1
                 continue
-            latest = latest_release(name)
+            latest = pin
+        else:
+            with console.status(f"[dim]{name}: looking up versions...[/dim]"):
+                baseline = baseline_resolver.resolve(name, spec)
+                installed = baseline.installed_version
+                if baseline.status == BaselineStatus.NOT_INSTALLED:
+                    rows.append((name, "-", "-", "-", "[yellow]skipped: not installed[/yellow]"))
+                    continue
+                if baseline.status != BaselineStatus.MATCH:
+                    rows.append((name, installed or "-", "-", "-",
+                                 "[yellow]skipped: installed version does not match the declaration[/yellow]"))
+                    continue
+                latest = latest_release(name)
         if latest is None:
             rows.append((name, installed, "?", "-", "[yellow]skipped: PyPI lookup failed[/yellow]"))
             continue
@@ -325,14 +467,20 @@ def outdated(
         per_package[name] = findings
         all_findings.extend(findings)
 
-    table = Table(box=box.ROUNDED, title="Outdated dependencies", header_style="bold magenta")
-    for column in ("Package", "Installed", "Latest", "Calls", "Result"):
+    table = Table(box=box.ROUNDED, title="Raised pins" if pinned else "Outdated dependencies",
+                  header_style="bold magenta")
+    for column in ("Package", "Installed", "Pinned" if pinned else "Latest", "Calls", "Result"):
         table.add_column(column)
     for row in rows:
         table.add_row(*[str(c) if c.startswith("[") else escape(str(c)) for c in row])
     if rows:
         console.print(table)
-    console.print(f"[dim]{up_to_date} dependenc{'y is' if up_to_date == 1 else 'ies are'} already up to date.[/dim]")
+    if pinned:
+        if not rows:
+            console.print("[green]✓ No pin is newer than the installed version: nothing to check.[/green]")
+    else:
+        console.print(f"[dim]{up_to_date} dependenc{'y is' if up_to_date == 1 else 'ies are'} "
+                      f"already up to date.[/dim]")
 
     if details:
         for name, findings in per_package.items():
@@ -342,8 +490,8 @@ def outdated(
 
     Reporter().report(all_findings, label="Outdated check", json_path=json_report, sarif_path=sarif, quiet=True)
     if any(f.severity == "ERROR" for f in all_findings):
-        console.print("\n[bold red]Some upgrades break your code.[/bold red] Run with --details, or "
-                      "`drift-check upgrade <package> --to <version>`, to see where.")
+        console.print("\n[bold red]Some upgrades break your code.[/bold red] Run with --details to see where, "
+                      "or `drift-check upgrade <package> --find-safe` for the newest version that works.")
         raise typer.Exit(code=EXIT_BREAKING)
 
 
@@ -665,6 +813,11 @@ def python_command(
         engine = RuleEngine()
         std_findings = []
         with console.status(f"[dim]Checking {len(std_calls)} standard library call(s)...[/dim]"):
+            resolver.prefetch_in(target.python, [(c.package_name, c.method_name) for c in std_calls])
+            resolver.prefetch_in(project_python, [
+                (c.package_name, c.method_name) for c in std_calls
+                if RuleEngine.needs_baseline(c, resolver.resolve_in(target.python, c.package_name, c.method_name))
+            ])
             for call in std_calls:
                 sig = resolver.resolve_in(target.python, call.package_name, call.method_name)
                 baseline = resolver.resolve_in(project_python, call.package_name, call.method_name) \
@@ -758,4 +911,4 @@ def ci_report(
 
 
 if __name__ == "__main__":
-    run()
+    run()

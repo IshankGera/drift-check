@@ -46,6 +46,8 @@ class SignatureDefinition:
     required_params: List[str] = field(default_factory=list)
     # Deprecation message from the target version, if the API is marked deprecated
     deprecated: Optional[str] = None
+    # The library's own explanation when an attribute was removed on purpose (METHOD_NOT_FOUND)
+    removal_hint: Optional[str] = None
 
 
 @dataclass

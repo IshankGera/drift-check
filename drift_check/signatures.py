@@ -32,8 +32,12 @@ SDK_REGISTRY = {
 _MISSING = object()
 
 
+_MARK = "@@drift-check@@"
+
+
 def emit(status, **extra):
-    print(json.dumps(dict(status=status, **extra)))
+    # Marked, so output a package prints while being imported is never taken for a result
+    print(_MARK + json.dumps(dict(status=status, **extra)))
 
 
 def is_lazy_property(obj):
@@ -206,6 +210,19 @@ def _is_api_member(value):
     )
 
 
+def removal_hint(message, module, name):
+    """
+    Libraries that remove an attribute on purpose often say what to use instead, from a
+    module __getattr__ (NumPy 2: "`np.float_` was removed in the NumPy 2.0 release. Use
+    `np.float64` instead."). The plain "module 'x' has no attribute 'y'" carries nothing.
+    """
+    plain = f"module '{module.__name__}' has no attribute '{name}'"
+    message = (message or "").strip().strip('"').strip()
+    if not message or message == plain or message.startswith(plain):
+        return None
+    return message
+
+
 def traverse(package_name, method_name):
     """
     Walk package.method_name. Returns (status, obj, drop_first).
@@ -227,8 +244,13 @@ def traverse(package_name, method_name):
         return "IMPORT_FAILED", f"{type(e).__name__}: {e}", False
 
     drop_first = False
+    hint = None
     for part in parts:
         drop_first = False
+        # "create_engine()": the object a factory function returns, from its return type hint
+        returned = part.endswith("()")
+        if returned:
+            part = part[:-2]
         if obj.__class__.__name__ == "APIRemovedInV1Proxy":
             return "METHOD_NOT_FOUND", None, False
         try:
@@ -236,7 +258,12 @@ def traverse(package_name, method_name):
                 # Look up without triggering descriptors so properties are visible.
                 nxt = inspect.getattr_static(obj, part, _MISSING)
             else:
-                nxt = getattr(obj, part, _MISSING)
+                try:
+                    nxt = getattr(obj, part)
+                except AttributeError as e:
+                    nxt = _MISSING
+                    if inspect.ismodule(obj):
+                        hint = removal_hint(str(e), obj, part)
         except Exception:
             # Custom SDK removal proxies raise on attribute access
             return "METHOD_NOT_FOUND", None, False
@@ -265,7 +292,7 @@ def traverse(package_name, method_name):
             return "METHOD_NOT_FOUND", None, False
 
         if nxt is _MISSING:
-            return "METHOD_NOT_FOUND", None, False
+            return "METHOD_NOT_FOUND", hint, False
 
         if inspect.isclass(obj) and is_lazy_property(nxt):
             typ = return_type(property_getter(nxt))
@@ -280,6 +307,15 @@ def traverse(package_name, method_name):
             drop_first = True          # plain method looked up on the class: first param is self
 
         obj = nxt
+        if returned:
+            drop_first = False
+            if not inspect.isclass(obj):
+                typ = return_type(inspect.unwrap(obj)) if callable(obj) else None
+                if typ is None:
+                    typ = return_type(obj) if callable(obj) else None
+                if typ is None or not inspect.isclass(typ):
+                    return "UNRESOLVED", None, False  # no usable hint: never an ERROR
+                obj = typ
 
     if obj.__class__.__name__ == "APIRemovedInV1Proxy":
         return "METHOD_NOT_FOUND", None, False
@@ -365,10 +401,25 @@ def model_field_names(obj):
 
 
 def main():
-    package_name, method_name = sys.argv[1], sys.argv[2]
+    if sys.argv[1] == "--batch":
+        # One interpreter for many lookups: importing a large package once, not per call
+        for package_name, method_name in json.loads(sys.stdin.read()):
+            try:
+                inspect_one(package_name, method_name)
+            except BaseException:
+                emit("UNSUPPORTED_CALLABLE")
+            sys.stdout.flush()
+        return
+    inspect_one(sys.argv[1], sys.argv[2])
+
+
+def inspect_one(package_name, method_name):
     status, obj, drop_first = traverse(package_name, method_name)
     if status == "IMPORT_FAILED":
         emit(status, detail=obj)
+        return
+    if status == "METHOD_NOT_FOUND":
+        emit(status, hint=obj)
         return
     if status != "SUCCESS":
         emit(status)
@@ -434,6 +485,20 @@ if __name__ == "__main__":
 _NO_STUB_FALLBACK = {"METHOD_NOT_FOUND", "IMPORT_FAILED", "UNRESOLVED"}
 
 
+_MARK = "@@drift-check@@"
+
+
+def _results(stdout: str) -> List[dict]:
+    out = []
+    for line in stdout.splitlines():
+        if line.startswith(_MARK):
+            try:
+                out.append(json.loads(line[len(_MARK):]))
+            except json.JSONDecodeError:
+                out.append({"status": "UNSUPPORTED_CALLABLE"})
+    return out
+
+
 class RuntimeProvider:
     def __init__(self, verbose: bool = False):
         self.verbose = verbose
@@ -444,19 +509,35 @@ class RuntimeProvider:
             capture_output=True,
             text=True,
         )
-        lines = result.stdout.strip().splitlines()
+        lines = _results(result.stdout)
         if result.returncode != 0 or not lines:
-            if self.verbose:
-                print("\n--- RUNTIME WORKER ERROR ---")
-                print("Python:", python_exec, "| Call:", f"{package_name}.{method_name}")
-                print("STDERR:", result.stderr)
-                print("----------------------------\n")
+            self._report(result, python_exec, f"{package_name}.{method_name}")
             return {"status": "UNSUPPORTED_CALLABLE"}
+        return lines[-1]
+
+    def resolve_many(self, python_exec: str, items: List[Tuple[str, str]]) -> Optional[List[dict]]:
+        """Many lookups in one interpreter. None if the batch could not run (callers fall back)."""
+        if not items:
+            return []
         try:
-            # Imported packages may print on import; the worker's JSON is the last line.
-            return json.loads(lines[-1])
-        except json.JSONDecodeError:
-            return {"status": "UNSUPPORTED_CALLABLE"}
+            result = subprocess.run(
+                [python_exec, "-c", INLINE_WORKER, "--batch"],
+                input=json.dumps(items), capture_output=True, text=True,
+            )
+        except OSError:
+            return None
+        lines = _results(result.stdout)
+        if len(lines) != len(items):
+            self._report(result, python_exec, f"batch of {len(items)}")
+            return None  # e.g. a lookup crashed the interpreter: redo them one by one
+        return lines
+
+    def _report(self, result, python_exec, what):
+        if self.verbose:
+            print("\n--- RUNTIME WORKER ERROR ---")
+            print("Python:", python_exec, "| Call:", what)
+            print("STDERR:", result.stderr)
+            print("----------------------------\n")
 
 
 class StubProvider:
@@ -611,8 +692,39 @@ class SignatureResolver:
             self._cache[key] = self._resolve_with(self.project_python_exec, package_name, method_name)
         return self._cache[key]
 
-    def _resolve_with(self, python_exec: str, package_name: str, method_name: str) -> SignatureDefinition:
-        data = self.runtime_provider.resolve(python_exec, package_name, method_name)
+    def _exec_for(self, which: str) -> str:
+        if which == "baseline":
+            return self.project_python_exec
+        return self.sandbox_python_exec if self.sandbox_dir else self.project_python_exec
+
+    def prefetch(self, which: str, items) -> None:
+        """
+        Resolves many (package, method) pairs in one interpreter run and caches them.
+        which: "target" or "baseline". Anything not resolved here is resolved one by one later.
+        """
+        python_exec = self._exec_for(which)
+        todo = sorted({(p, m) for p, m in items if (which, p, m) not in self._cache})
+        data = self.runtime_provider.resolve_many(python_exec, todo)
+        if data is None:
+            return
+        for (package_name, method_name), d in zip(todo, data):
+            self._cache[(which, package_name, method_name)] = self._resolve_with(
+                python_exec, package_name, method_name, data=d)
+
+    def prefetch_in(self, python_exec: str, items) -> None:
+        """Like prefetch, for resolve_in (any interpreter)."""
+        todo = sorted({(p, m) for p, m in items if ("in", python_exec, p, m) not in self._cache})
+        data = self.runtime_provider.resolve_many(python_exec, todo)
+        if data is None:
+            return
+        for (package_name, method_name), d in zip(todo, data):
+            self._cache[("in", python_exec, package_name, method_name)] = self._resolve_with(
+                python_exec, package_name, method_name, data=d)
+
+    def _resolve_with(self, python_exec: str, package_name: str, method_name: str,
+                      data: Optional[dict] = None) -> SignatureDefinition:
+        if data is None:
+            data = self.runtime_provider.resolve(python_exec, package_name, method_name)
         if self.verbose:
             print(f"[verbose] {package_name}.{method_name} via {python_exec}: {data}")
         status = data.get("status", "UNSUPPORTED_CALLABLE")
@@ -642,4 +754,4 @@ class SignatureResolver:
                                            deprecated=data.get("deprecated"))
 
         return SignatureDefinition(package_name, method_name, [], is_unknown=True, error_code=status,
-                                   deprecated=data.get("deprecated"))
+                                   deprecated=data.get("deprecated"), removal_hint=data.get("hint"))

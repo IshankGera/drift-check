@@ -1,0 +1,18 @@
+# Use from your project's .pre-commit-config.yaml:
+#
+#   - repo: https://github.com/IshankGera/drift-check
+#     rev: v0.8.0
+#     hooks:
+#       - id: drift-check-pins
+#
+# Runs only when a requirements file or pyproject.toml changes. It checks every pin you raised
+# (e.g. numpy==1.26.4 -> numpy==2.2.0) against your code, using the versions still installed in
+# your project's .venv as the baseline, and blocks the commit if the new pin breaks your calls.
+- id: drift-check-pins
+  name: drift-check (does the raised pin break my code?)
+  description: Checks pins raised in requirements files against the calls in your code.
+  entry: drift-check outdated --pinned --details
+  language: python
+  pass_filenames: false
+  files: (^|/)(requirements[^/]*\.(txt|in)|pyproject\.toml)$
+  stages: [pre-commit, pre-push, manual]

@@ -18,9 +18,16 @@ class EnvironmentDetector:
         if override and Path(override).exists():
             return override
 
-        # 1. Check for an actively sourced virtual environment
+        # 1. Check for an actively sourced virtual environment. When that is drift-check's own
+        #    environment (pre-commit and pipx run tools inside one), the project's .venv wins.
         active_venv = os.environ.get("VIRTUAL_ENV")
+        own_env = False
         if active_venv:
+            try:
+                own_env = Path(active_venv).resolve() == Path(sys.prefix).resolve()
+            except OSError:
+                own_env = False
+        if active_venv and not own_env:
             if os.name == 'nt':
                 exec_path = Path(active_venv) / "Scripts" / "python.exe"
             else:

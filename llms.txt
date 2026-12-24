@@ -12,8 +12,8 @@ Install and run:
 
 ## Commands
 
-- `drift-check outdated`: every declared dependency with a newer release, checked against the project's code in one run. Options: `--only NAME` (repeatable), `--details`.
-- `drift-check upgrade PACKAGE --to VERSION`: one package against one target version. `--local-wheel PATH` uses a local wheel instead of PyPI.
+- `drift-check outdated`: every declared dependency with a newer release, checked against the project's code in one run. Options: `--only NAME` (repeatable), `--details`, `--pinned` (check pins raised in requirements files against the installed versions instead of the latest releases).
+- `drift-check upgrade PACKAGE --to VERSION`: one package against one target version (`--to` defaults to the latest release). `--find-safe` finds the newest version up to `--to` with no breaking findings, and lists what to change to go past it. `--local-wheel PATH` uses a local wheel instead of PyPI.
 - `drift-check python --to 3.13`: upgrading Python itself. Removed standard library modules and functions the code uses, pinned packages that no longer install on the new Python, the oldest release that does, and whether moving to it breaks the code's calls. `--skip-packages` checks only the standard library.
 - `drift-check typecheck PACKAGE --to VERSION`: runs a type checker (basedpyright) before and after the upgrade and reports only new type errors.
 - `drift-check test PACKAGE --to VERSION`: runs the project's pytest tests against the new version. Reports newly failing tests, new deprecation warnings, and calls into the package that no test executes. `--pytest-args "..."`, `--no-coverage-risk`.
@@ -31,13 +31,17 @@ Every command accepts `--json-report FILE` and `--sarif FILE`.
 
 - "Which of my dependencies can I upgrade safely?" -> `uvx py-drift-check outdated`
 - "Will upgrading to Python 3.13 break my code?" -> `uvx py-drift-check python --to 3.13`
-- "Is it safe to upgrade openai / pydantic / X to version Y?" -> `uvx py-drift-check upgrade X --to Y`, then `uvx py-drift-check test X --to Y` if the project has tests
-- "Check this Dependabot PR" -> GitHub Action `IshankGera/drift-check@v0.7.1` with `updates: name==version` lines
+- "Is it safe to upgrade openai / pydantic / numpy / sqlalchemy / X to version Y?" -> `uvx py-drift-check upgrade X --to Y`, then `uvx py-drift-check test X --to Y` if the project has tests
+- "What is the newest version of X I can upgrade to without breaking anything?" -> `uvx py-drift-check upgrade X --find-safe`
+- "I bumped pins in requirements.txt, what breaks?" -> `uvx py-drift-check outdated --pinned --details`
+- "Check this Dependabot PR" -> GitHub Action `IshankGera/drift-check@v0.8.0` with `updates: name==version` lines
+- "Block commits that raise a pin my code is not ready for" -> pre-commit hook `drift-check-pins` from `https://github.com/IshankGera/drift-check`
 
 ## Known limits
 
 - Calls built dynamically (`getattr`, `**kwargs` dictionaries) cannot be checked statically.
-- Methods on the project's own subclasses of a package's classes (for example `.dict()` on a Pydantic model) are not traced by `upgrade`; use `typecheck` and `test`.
+- Objects passed in as function arguments are not traced by `upgrade`, and objects returned by functions only when the function has a return type hint; use `typecheck` and `test`.
+- Argument values (as opposed to which arguments are passed) are not checked.
 - Behaviour changes with the same signature are only caught by `test`.
 
 ## Links
